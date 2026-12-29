@@ -24,6 +24,9 @@ pub struct InboxRow {
     pub snippet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snooze_until: Option<i64>,
+    /// Your own message: when to remind about it if nobody replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_at: Option<i64>,
     pub labels: Vec<String>,
     /// Only in search results: the text around the match, with `<mark>` and `</mark>` around the
     /// found words. Everything else in it is the sender's text, so it is never HTML.
@@ -200,6 +203,10 @@ pub struct Settings {
     pub notify: bool,
     /// Ask once a day whether there is a newer version.
     pub updates: bool,
+    /// Say once a day what waits for a person.
+    pub summary: bool,
+    /// When, in minutes after midnight.
+    pub summary_at: u32,
     pub assistant: Assistant,
 }
 
@@ -297,6 +304,8 @@ impl Default for Settings {
             keep_running: false,
             notify: true,
             updates: true,
+            summary: false,
+            summary_at: 8 * 60 + 30,
             assistant: Assistant::default(),
         }
     }
