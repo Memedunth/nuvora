@@ -648,6 +648,10 @@ pub struct LabelsChanged {
     pub labels: Vec<String>,
 }
 
+/// How long a move can be taken back, in milliseconds. The host lets the server know of it later
+/// than that.
+pub const UNDO_MS: i64 = 8_000;
+
 /// `mail:removed`: the message left the list it was in.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
