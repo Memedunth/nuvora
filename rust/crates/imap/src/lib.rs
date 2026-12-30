@@ -530,6 +530,7 @@ fn guess_roles(folders: &mut [Mailbox], names: &[Name]) {
                 "spamverdacht",
                 "unerwünscht",
                 "спам",
+                "небажана пошта",
             ],
         ),
         (
@@ -551,12 +552,14 @@ fn guess_roles(folders: &mut [Mailbox], names: &[Name]) {
         ),
     ] {
         if missing(folders, role)
-            && let Some(folder) = folders.iter_mut().find(|folder| {
-                let last = folder.name.rsplit(['/', '.']).next().unwrap_or_default();
-                folder.role.is_none() && usual.contains(&last.to_lowercase().as_str())
+            && let Some(index) = usual.iter().find_map(|&candidate| {
+                folders.iter().position(|folder| {
+                    let last = folder.name.rsplit(['/', '.']).next().unwrap_or_default();
+                    folder.role.is_none() && last.to_lowercase() == candidate
+                })
             })
         {
-            folder.role = Some(role);
+            folders[index].role = Some(role);
         }
     }
 }
@@ -760,5 +763,35 @@ mod tests {
         super::guess_roles(&mut announced, &[]);
         assert_eq!(announced[0].role, None);
         assert_eq!(announced[1].role, Some(FolderRole::Sent));
+
+        // Earlier names in the role table (English) win over localized names regardless of server order.
+        let mut english_priority = vec![
+            Mailbox {
+                name: "Gesendet".into(),
+                role: None,
+            },
+            Mailbox {
+                name: "Sent".into(),
+                role: None,
+            },
+            Mailbox {
+                name: "Papierkorb".into(),
+                role: None,
+            },
+            Mailbox {
+                name: "Trash".into(),
+                role: None,
+            },
+            Mailbox {
+                name: "Небажана пошта".into(),
+                role: None,
+            },
+        ];
+        super::guess_roles(&mut english_priority, &[]);
+        assert_eq!(english_priority[0].role, None);
+        assert_eq!(english_priority[1].role, Some(FolderRole::Sent));
+        assert_eq!(english_priority[2].role, None);
+        assert_eq!(english_priority[3].role, Some(FolderRole::Trash));
+        assert_eq!(english_priority[4].role, Some(FolderRole::Junk));
     }
 }
