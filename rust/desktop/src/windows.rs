@@ -2,7 +2,9 @@
 
 use crate::commands::{Mail, text};
 use crate::events::emit;
-use nuvora_core::view::Letter;
+use jiff::{Timestamp, tz::TimeZone};
+use nuvora_core::{Address, view::Letter};
+use nuvora_store::StoredMessage;
 use std::path::{Path, PathBuf};
 use tauri::{
     AppHandle, Manager, UriSchemeContext, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -36,6 +38,11 @@ pub fn window<'a, M: Manager<Wry>>(
             follow(&app, &url);
             NewWindowResponse::Deny
         });
+    #[cfg(feature = "smoke")]
+    let window = window
+        .visible(false)
+        // macOS suspends the timers of a page whose window is not on screen.
+        .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
     in_profile(window, profile)
 }
 
@@ -83,12 +90,28 @@ pub fn follow(app: &AppHandle, url: &Url) {
     }
 }
 
-/// The recipient and the subject. The text is left out: a page must not write for a person.
+/// The recipients and the subject. The text is left out, a page must not write for a person, and
+/// so is `bcc`: nobody is added unseen.
 fn letter(url: &Url) -> Letter {
-    let subject = url.query_pairs().find(|(name, _)| name == "subject");
+    // Not `query_pairs`: a plus is a plus here (RFC 6068, section 5), and a space in a web form.
+    let fields = url.query().unwrap_or_default().split('&');
+    let fields: Vec<_> = fields.filter_map(|field| field.split_once('=')).collect();
+    let all = |wanted: &'static str| {
+        let found = fields.iter().copied();
+        found.filter(move |(name, _)| name.eq_ignore_ascii_case(wanted))
+    };
+    // The fields have one line, and an address has no control characters.
+    let text = |value: &str| nuvora_mime::percent_decode(value).replace(char::is_control, "");
+    let people = |lists: Vec<&str>| {
+        let lists = lists.into_iter().map(text);
+        let lists = lists.filter(|list| !list.trim().is_empty());
+        lists.collect::<Vec<_>>().join(", ")
+    };
+    let to = all("to").map(|(_, value)| value);
     Letter {
-        to: url.path().replace("%20", " ").replace("%40", "@"),
-        subject: subject.map(|(_, value)| value.into_owned()),
+        to: people([url.path()].into_iter().chain(to).collect()),
+        cc: people(all("cc").map(|(_, value)| value).collect()),
+        subject: all("subject").next().map(|(_, value)| text(value)),
     }
 }
 
@@ -141,6 +164,8 @@ pub fn mail<'a, M: Manager<Wry>>(
 pub async fn open_message(app: AppHandle, message_id: i64) -> Result<(), String> {
     let label = format!("{MESSAGE}{message_id}");
     if let Some(window) = app.get_webview_window(&label) {
+        // The focus does not bring back a minimized window.
+        window.unminimize().map_err(text)?;
         return window.set_focus().map_err(text);
     }
     let profile = app.state::<Profile>();
@@ -213,11 +238,17 @@ pub fn print_page(
         *missing.status_mut() = http::StatusCode::NOT_FOUND;
         return missing;
     };
-    let images = if uri.query() == Some("images") {
-        "data: https:"
-    } else {
-        "data:"
-    };
+    let (policy, page) = paper(message, uri.query() == Some("images"), TimeZone::system());
+    let response = http::Response::builder()
+        .header(http::header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(http::header::CONTENT_SECURITY_POLICY, policy)
+        .body(page.into_bytes());
+    response.unwrap_or_default()
+}
+
+/// What the page of a message may load, and the page.
+fn paper(message: StoredMessage, images: bool, zone: TimeZone) -> (String, String) {
+    let images = if images { "data: https:" } else { "data:" };
     let policy = format!(
         "default-src 'none'; img-src {images}; style-src 'unsafe-inline'; font-src data:; \
          form-action 'none'; base-uri 'none'"
@@ -227,19 +258,38 @@ pub fn print_page(
         None => format!("<pre>{}</pre>", escape(&message.text.unwrap_or_default())),
     };
     let subject = escape(message.subject.as_deref().unwrap_or("(no subject)"));
-    let from = message.from.into_iter();
-    let from = from.flat_map(|from| from.name.into_iter().chain([from.address]));
-    let from = from.collect::<Vec<_>>().join(", ");
+    let people = |people: Vec<Address>| {
+        let people = people.into_iter().map(|person| match person.name {
+            Some(name) => format!("{name} <{}>", person.address),
+            None => person.address,
+        });
+        people.collect::<Vec<_>>().join(", ")
+    };
+    let to = Some(people(message.to)).filter(|to| !to.is_empty());
+    let date = message
+        .date
+        .and_then(|at| Timestamp::from_millisecond(at).ok());
+    let date = date.map(|at| {
+        zone.to_datetime(at)
+            .strftime("%-d %B %Y, %H:%M")
+            .to_string()
+    });
+    let head = [
+        Some(people(message.from)),
+        to.map(|to| format!("To: {to}")),
+        date,
+    ];
+    let head: Vec<_> = head
+        .into_iter()
+        .flatten()
+        .map(|line| escape(&line))
+        .collect();
     let page = format!(
         "<!doctype html><meta charset=\"utf-8\"><title>{subject}</title>\
          <style>{PRINT_STYLE}</style><header><h1>{subject}</h1><p>{}</p></header>{body}",
-        escape(&from),
+        head.join("<br>"),
     );
-    let response = http::Response::builder()
-        .header(http::header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header(http::header::CONTENT_SECURITY_POLICY, policy)
-        .body(page.into_bytes());
-    response.unwrap_or_default()
+    (policy, page)
 }
 
 const PRINT_STYLE: &str = "@page{margin:16mm}\
@@ -258,6 +308,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_printed_message_runs_nothing_and_loads_only_what_is_allowed() {
+        let message = |html: Option<&str>| StoredMessage {
+            account_id: 1,
+            message_id: None,
+            references: None,
+            subject: Some("<b>Plan</b> & more".into()),
+            from: vec![Address {
+                name: Some("Ann <script>".into()),
+                address: "ann@example.test".into(),
+            }],
+            to: ["bo@example.test", "cy@example.test"]
+                .map(|address| Address {
+                    name: None,
+                    address: address.into(),
+                })
+                .into(),
+            date: Some(1_798_466_700_000),
+            text: Some("One\nTwo <i>".into()),
+            html: html.map(str::to_owned),
+            fetched: true,
+            seen: true,
+            attachments: Vec::new(),
+        };
+        let html = "<p onclick=x()>Hello</p><script>x()</script>";
+        let (policy, page) = paper(message(Some(html)), false, TimeZone::UTC);
+        assert!(policy.starts_with("default-src 'none'; img-src data:;"));
+        assert!(!policy.contains("https:") && !policy.contains("script-src"));
+        assert!(page.contains("<h1>&lt;b>Plan&lt;/b> &amp; more</h1>"));
+        assert!(page.contains(
+            "<p>Ann &lt;script> &lt;ann@example.test><br>To: bo@example.test, cy@example.test<br>\
+             28 December 2026, 14:05</p>"
+        ));
+        assert!(page.contains("<p>Hello</p>"));
+        assert!(!page.contains("<script") && !page.contains("onclick"));
+
+        let mut bare = message(Some(" "));
+        bare.to.clear();
+        bare.date = None;
+        let (policy, page) = paper(bare, true, TimeZone::UTC);
+        assert!(policy.contains("img-src data: https:;"));
+        assert!(page.contains("&lt;ann@example.test></p>"));
+        assert!(page.ends_with("<pre>One\nTwo &lt;i></pre>"));
+    }
+
+    #[test]
     fn a_window_keeps_its_page() {
         let allowed = |url: &str| is_app_page(&url.parse().unwrap());
         assert!(allowed("http://tauri.localhost/index.html"));
@@ -274,8 +369,44 @@ mod tests {
             letter(&url.parse().unwrap()),
             Letter {
                 to: "ann@example.test".into(),
+                cc: String::new(),
                 subject: Some("About it".into()),
             }
+        );
+        let url = "mailto:?To=a@example.test&cc=c%40example.test&bcc=x@example.test&body=Pay";
+        assert_eq!(
+            letter(&url.parse().unwrap()),
+            Letter {
+                to: "a@example.test".into(),
+                cc: "c@example.test".into(),
+                subject: None,
+            }
+        );
+        let both = letter(&"mailto:a@example.test?to=b@example.test".parse().unwrap());
+        assert_eq!(both.to, "a@example.test, b@example.test");
+        let subject = |url: &str| letter(&url.parse().unwrap()).subject;
+        assert_eq!(
+            subject("mailto:a@example.test?Subject=C++%20%D1%82%D0%B0%0D%0ABcc:%20%26").as_deref(),
+            Some("C++ таBcc: &")
+        );
+        assert_eq!(subject("mailto:a@example.test?subject"), None);
+        let to = |url: &str| letter(&url.parse().unwrap()).to;
+        assert_eq!(
+            to("mailto:news%2Bid=7%3D@example.test"),
+            "news+id=7=@example.test"
+        );
+        assert_eq!(
+            to("mailto:a+b@example.test,c@example.test"),
+            "a+b@example.test,c@example.test"
+        );
+        assert_eq!(
+            to("mailto:a@example.test%0D%0ABcc:b@example.test"),
+            "a@example.testBcc:b@example.test"
+        );
+        let subject = |url: &str| letter(&url.parse().unwrap()).subject;
+        assert_eq!(
+            subject("mailto:a@example.test?Subject=Stop"),
+            Some("Stop".into())
         );
     }
 }

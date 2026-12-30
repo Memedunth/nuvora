@@ -40,6 +40,8 @@ struct Arguments {
     #[serde(skip_serializing_if = "Option::is_none")]
     folder_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     label_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message_id: Option<i64>,
@@ -161,8 +163,12 @@ pub enum Scope {
     Calendar,
 }
 
-pub async fn messages(scope: Scope) -> Answer<Vec<InboxRow>> {
-    let none = Arguments::default();
+/// The first `limit` rows.
+pub async fn messages(scope: Scope, limit: usize) -> Answer<Vec<InboxRow>> {
+    let none = Arguments {
+        limit: Some(limit),
+        ..Arguments::default()
+    };
     match scope {
         Scope::Inbox(account_id) => {
             let lane = Some(Lane::Inbox);
@@ -245,8 +251,9 @@ pub async fn set_flags(message: i64, changes: FlagChanges) -> Answer<()> {
     .await
 }
 
-/// `target` is `archive` or `trash`.
-pub async fn move_to(message: i64, target: &'static str) -> Answer<()> {
+/// `target` is `archive` or `trash`. The answer is the folder the message came from, which
+/// [`undo_move`] needs; `None` when it cannot come back.
+pub async fn move_to(message: i64, target: &'static str) -> Answer<Option<i64>> {
     let target = Some(target);
     call(
         "move_message",
@@ -258,10 +265,23 @@ pub async fn move_to(message: i64, target: &'static str) -> Answer<()> {
     .await
 }
 
-pub async fn move_to_folder(message: i64, folder: i64) -> Answer<()> {
+pub async fn move_to_folder(message: i64, folder: i64) -> Answer<Option<i64>> {
     let folder_id = Some(folder);
     call(
         "move_to_folder",
+        Arguments {
+            folder_id,
+            ..about(message)
+        },
+    )
+    .await
+}
+
+/// Take a move back, for as long as the server has not heard of it.
+pub async fn undo_move(message: i64, from: i64) -> Answer<()> {
+    let folder_id = Some(from);
+    call(
+        "undo_move",
         Arguments {
             folder_id,
             ..about(message)
@@ -274,6 +294,18 @@ pub async fn move_to_folder(message: i64, folder: i64) -> Answer<()> {
 pub async fn snooze(message: i64, until: Option<i64>) -> Answer<()> {
     call(
         "snooze",
+        Arguments {
+            until,
+            ..about(message)
+        },
+    )
+    .await
+}
+
+/// Remind about a message of one's own if nobody replies until a moment, or not any more.
+pub async fn remind_about(message: i64, until: Option<i64>) -> Answer<()> {
+    call(
+        "remind_about",
         Arguments {
             until,
             ..about(message)

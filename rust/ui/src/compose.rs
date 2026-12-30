@@ -10,8 +10,8 @@ use crate::{
     format::{self, Local},
     host,
     icons::{Glyph, Icon, IconButton},
-    modal::{Modal, focused},
-    select::{Choice, ContextMenu, Menu},
+    modal::{Modal, focused, return_focus},
+    select::{Choice, ContextMenu, Menu, Reminder},
     templates::{insert, point_at},
     writing::{Failure, Writer, joined},
 };
@@ -37,7 +37,6 @@ const TEMPLATES: [&str; 4] = [
 pub struct Leaving {
     id: i64,
     until: i64,
-    origin: Option<i64>,
 }
 
 fn now() -> i64 {
@@ -60,21 +59,17 @@ impl Mail {
         let account = draft.account.ok_or("Choose an account to send from.")?;
         let until = now() + UNDO;
         let id = host::schedule(account, self.finished(draft), until).await?;
-        self.leaving.set(Some(Leaving {
-            id,
-            until,
-            origin: draft.origin,
-        }));
+        self.leaving.set(Some(Leaving { id, until }));
         Ok(())
     }
 
     /// Take a queued message back and open it for writing.
-    fn take_back(self, id: i64, origin: Option<i64>) {
+    fn take_back(self, id: i64) {
         self.run(async move {
             let send = host::take_back(id).await?;
             self.refresh();
             let send = send.ok_or("This message is already on its way.")?;
-            let draft = Draft::from_queue(send, origin);
+            let draft = Draft::from_queue(send);
             self.compose(self.unsigned(draft));
             Ok(())
         });
@@ -90,10 +85,10 @@ impl Mail {
         }
     }
 
-    pub fn answer(self, message: i64, reply: Reply, text: String) {
+    pub fn answer(self, message: i64, reply: Reply, text: String, remind_at: Option<i64>) {
         self.run(async move {
-            let draft = answered(message, reply).await?;
-            self.compose(draft.with_text(&text));
+            let draft = answered(message, reply).await?.with_text(&text);
+            self.compose(Draft { remind_at, ..draft });
             Ok(())
         });
     }
@@ -131,7 +126,7 @@ enum Busy {
 pub fn Composer(mail: Mail, draft: Draft) -> impl IntoView {
     let text = NodeRef::<html::Textarea>::new();
     let opened = now();
-    let title = match (draft.origin, draft.in_reply_to.is_some()) {
+    let title = match (&draft.origin, draft.in_reply_to.is_some()) {
         (Some(_), _) => "Edit draft",
         (None, true) => "Reply",
         (None, false) => "New message",
@@ -204,7 +199,7 @@ pub fn Composer(mail: Mail, draft: Draft) -> impl IntoView {
                 Ok(()) => {
                     close();
                     if let (Busy::Saving, Some(old)) = (how, written.origin) {
-                        mail.run(host::delete_draft(old));
+                        mail.run(host::delete_draft(old.id));
                     }
                     if let Some(at) = at {
                         let when = format::future_time(Local::at(at), Local::at(now()));
@@ -428,6 +423,11 @@ pub fn Composer(mail: Mail, draft: Draft) -> impl IntoView {
                                         </button>
                                     </span>
                                 </Show>
+                                <Reminder
+                                    at=Signal::derive(move || draft.with(|draft| draft.remind_at))
+                                    choose=move |at| draft.update(|draft| draft.remind_at = at)
+                                    disabled=still
+                                />
                                 <span class="compose__spacer"></span>
                                 <button
                                     type="button"
@@ -573,6 +573,7 @@ pub fn QuickReply(
     /// Whether the box is shown.
     open: RwSignal<bool>,
 ) -> impl IntoView {
+    return_focus();
     let field = NodeRef::<html::Textarea>::new();
     let text = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
@@ -583,6 +584,7 @@ pub fn QuickReply(
             let _ = field.focus();
         });
     });
+    let remind_at = RwSignal::new(None::<i64>);
     let writer = Writer::new(mail);
     let tone = RwSignal::new(Tone::default());
     // What was in the field before the assistant wrote there, until a person changes the text.
@@ -705,7 +707,10 @@ pub fn QuickReply(
         spawn_local(async move {
             let sent = async {
                 let draft = answered(message, Reply::Sender).await?;
-                let draft = draft.with_text(&text.get_untracked());
+                let draft = Draft {
+                    remind_at: remind_at.get_untracked(),
+                    ..draft.with_text(&text.get_untracked())
+                };
                 mail.send(&draft).await
             };
             match sent.await {
@@ -798,7 +803,8 @@ pub fn QuickReply(
                     icon=Icon::Window
                     disabled=Signal::derive(still)
                     on:click=move |_| {
-                        mail.answer(message, Reply::Sender, text.get_untracked());
+                        let (text, at) = (text.get_untracked(), remind_at.get_untracked());
+                        mail.answer(message, Reply::Sender, text, at);
                         open.set(false);
                     }
                 />
@@ -811,6 +817,7 @@ pub fn QuickReply(
                     "Cancel"
                 </button>
                 <span class="inline-reply__hint">"Ctrl+Enter to send"</span>
+                <Reminder at=remind_at choose=move |at| remind_at.set(at) disabled=busy />
             </div>
         </div>
     }
@@ -820,7 +827,7 @@ pub fn QuickReply(
 #[component]
 pub fn UndoBar(mail: Mail, sent: Leaving) -> impl IntoView {
     let left = RwSignal::new(sent.until - now());
-    let timer = set_interval_with_handle(
+    let timer = set_interval(
         move || {
             left.set(sent.until - now());
             if left.get_untracked() <= 0 {
@@ -848,7 +855,7 @@ pub fn UndoBar(mail: Mail, sent: Leaving) -> impl IntoView {
                 class="undo-bar__btn"
                 on:click=move |_| {
                     mail.leaving.set(None);
-                    mail.take_back(sent.id, sent.origin);
+                    mail.take_back(sent.id);
                 }
             >
                 "Undo"
@@ -924,12 +931,8 @@ fn Unsent(mail: Mail, send: UnsentSend) -> impl IntoView {
         )
     });
     // It opens for writing instead of vanishing: this could be its only copy.
-    let back = (send.state != SendState::Sending).then(|| {
-        action(
-            "Take back",
-            Callback::new(move |()| mail.take_back(id, None)),
-        )
-    });
+    let back = (send.state != SendState::Sending)
+        .then(|| action("Take back", Callback::new(move |()| mail.take_back(id))));
     view! {
         <li class="scheduled-row">
             <span

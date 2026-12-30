@@ -8,6 +8,7 @@ mod backup;
 mod bodies;
 mod calendar;
 mod contacts;
+mod follow_ups;
 mod lists;
 mod mailbox;
 mod outbox;
@@ -25,7 +26,7 @@ pub use backup::{
 };
 pub use bodies::{Body, MessageLocation, SavedFile, StoredAttachment, StoredMessage};
 pub use calendar::EventRecord;
-pub use lists::{InboxCursor, InboxPage};
+pub use lists::ALL;
 pub use mailbox::{FolderRecord, FolderState, IMPORTED};
 pub use nuvora_core::view::{
     AttachmentSearchHit, InboxRow, Lane, LocalFlags, MailAccount, MailFolder, MailLabel,
@@ -115,6 +116,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/021_calendar_servers.sql"),
     ),
     ("templates", include_str!("../migrations/022_templates.sql")),
+    (
+        "held_moves",
+        include_str!("../migrations/023_held_moves.sql"),
+    ),
+    (
+        "follow_ups",
+        include_str!("../migrations/024_follow_ups.sql"),
+    ),
+    (
+        "contact_details",
+        include_str!("../migrations/025_contact_details.sql"),
+    ),
 ];
 /// The first ones, which a database of the earlier app has too.
 const LEGACY: usize = 17;
@@ -123,7 +136,6 @@ const LEGACY: usize = 17;
 pub enum StoreError {
     Sql(rusqlite::Error),
     IncompatibleHistory,
-    InvalidPageSize,
     DuplicateAccount,
     Missing,
 }
@@ -133,7 +145,6 @@ impl fmt::Display for StoreError {
         match self {
             Self::Sql(_) => f.write_str("SQLite operation failed"),
             Self::IncompatibleHistory => f.write_str("unsupported Nuvora schema migration history"),
-            Self::InvalidPageSize => f.write_str("Inbox page size must be in 1..=200"),
             Self::DuplicateAccount => f.write_str("this account is already added"),
             Self::Missing => f.write_str("the record no longer exists"),
         }
@@ -220,7 +231,7 @@ mod tests {
     #[test]
     fn applies_all_legacy_migrations_with_fts_enabled() {
         let store = fixture(Connection::open_in_memory().unwrap()).unwrap();
-        assert_eq!(verify_shipped_schema().unwrap(), 22);
+        assert_eq!(verify_shipped_schema().unwrap(), 25);
         let count: i64 = store.db.query_row(
             "SELECT count(*) FROM sqlite_schema WHERE name IN ('messages_fts', 'attachments_fts')",
             [],
@@ -249,42 +260,6 @@ mod tests {
     }
 
     #[test]
-    fn inbox_pages_cross_equal_dates_and_nulls_without_skips() {
-        let store = fixture(Connection::open_in_memory().unwrap()).unwrap();
-        store.db.execute_batch(
-            "INSERT INTO accounts(id,email,provider,auth_type) VALUES
-                (1,'alpha@example.test','imap','password'),(2,'beta@example.test','imap','password');
-             INSERT INTO folders(id,account_id,name) VALUES (1,1,'INBOX'),(2,2,'INBOX');
-             INSERT INTO messages(id,account_id,folder_id,date,deleted,snooze_until) VALUES
-                (1,1,1,100,0,NULL),(2,2,2,100,0,NULL),(3,1,1,NULL,0,NULL),
-                (4,1,1,NULL,0,NULL),(5,1,1,500,1,NULL),(6,1,1,400,0,600),
-                (7,1,2,400,0,NULL);",
-        ).unwrap();
-        for (account, expected) in [(None, vec![2, 1, 4, 3]), (Some(1), vec![1, 4, 3])] {
-            let mut cursor = None;
-            for (i, id) in expected.iter().enumerate() {
-                let page = store.inbox_page(account, cursor, 1).unwrap();
-                assert_eq!(page.rows.len(), 1);
-                assert_eq!(page.rows[0].id, *id);
-                assert_eq!(page.next.is_some(), i + 1 < expected.len());
-                cursor = page.next;
-            }
-        }
-        let exact = store.inbox_page(None, None, 4).unwrap();
-        assert_eq!(exact.rows.len(), 4);
-        assert_eq!(exact.next, None);
-        let empty = store.inbox_page(Some(99), None, 5).unwrap();
-        assert!(empty.rows.is_empty());
-        assert_eq!(empty.next, None);
-        for size in [0, 201] {
-            assert!(matches!(
-                store.inbox_page(None, None, size),
-                Err(StoreError::InvalidPageSize)
-            ));
-        }
-    }
-
-    #[test]
     fn rejects_unknown_or_incomplete_schema() {
         let store = fixture(Connection::open_in_memory().unwrap()).unwrap();
         store
@@ -304,7 +279,7 @@ mod tests {
         store
             .db
             .execute(
-                "INSERT INTO schema_migrations(version,name) VALUES (23,'future')",
+                "INSERT INTO schema_migrations(version,name) VALUES (99,'future')",
                 [],
             )
             .unwrap();

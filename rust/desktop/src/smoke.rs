@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use tauri::{Manager, utils::config::BackgroundThrottlingPolicy};
+use tauri::Manager;
 
 const PASS: &str = "SMOKE PASS";
 const FAIL: &str = "SMOKE FAIL ";
@@ -114,9 +114,10 @@ async fn servers() -> Servers {
         let html_type = "MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n";
         state.deliver("INBOX", mail("Design review", html_type, html));
         let notes = "--b\r\nContent-Type: text/plain\r\n\r\nThe notes are here.\r\n\
-                     --b\r\nContent-Type: text/plain; name=plan.txt\r\n\
+                     --b\r\nContent-Type: text/plain; charset=windows-1251; name=plan.txt\r\n\
+                     Content-Transfer-Encoding: base64\r\n\
                      Content-Disposition: attachment; filename=plan.txt\r\n\r\n\
-                     Ship the search.\r\n--b--\r\n";
+                     U2hpcCB0aGUgc2VhcmNoLiDH7eDp5Ogu\r\n--b--\r\n";
         state.deliver("INBOX", mail("Roadmap notes", mixed, notes));
         let notes = state.folder("INBOX").messages.last_mut();
         notes.expect("just delivered").structure = Some(
@@ -127,7 +128,12 @@ async fn servers() -> Servers {
         state.add_folder("Letters", "");
         state.deliver("Letters", mail("The beginning", "", "The oldest letter."));
         for number in 1..=200 {
-            state.deliver("Letters", mail(&format!("Letter {number}"), "", "Hello."));
+            // Every one answers the one before it.
+            let before = format!("In-Reply-To: <Letter-{}@example.test>\r\n", number - 1);
+            state.deliver(
+                "Letters",
+                mail(&format!("Letter {number}"), &before, "Hello."),
+            );
         }
         state.stall = Some("UID FETCH 1 (UID FLAGS");
     }
@@ -169,9 +175,6 @@ pub fn setup(_app: &tauri::App) -> Result<Setup, Box<dyn Error>> {
         secrets: Arc::<Memory>::default(),
         window: Box::new(move |window| {
             window
-                .visible(false)
-                // macOS suspends the timers of a page whose window is not on screen.
-                .background_throttling(BackgroundThrottlingPolicy::Disabled)
                 .initialization_script(script)
                 // The page reports through its title: a test needs no command of its own.
                 .on_document_title_changed(move |window, title| {

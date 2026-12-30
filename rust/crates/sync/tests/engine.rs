@@ -3,13 +3,13 @@
 use nuvora_auth::{Auth, Endpoints, Error as AuthError, Provider, Secret, SecretStore};
 use nuvora_conformance::{Cut, FakeImap, FakePop3, FakeSmtp};
 use nuvora_core::{
-    ComposedAttachment, ComposedMessage, FolderRole,
+    ComposedAttachment, ComposedMessage, FolderRole, StoredDraft,
     view::{
         CalendarEvent, InvitationKind, Rsvp, Rule, RuleAction, RuleCondition, RuleField,
         RuleOperator, RuleValue,
     },
 };
-use nuvora_store::{AuthType, EventRecord, MailStore, NewAccount, SearchFilters};
+use nuvora_store::{ALL, AuthType, EventRecord, MailStore, NewAccount, SearchFilters};
 use nuvora_sync::{Engine, Event, SendResult};
 use std::cell::RefCell;
 use std::{
@@ -188,7 +188,7 @@ fn subjects(engine: &Engine, account: i64, folder: &str) -> Vec<String> {
     let mut subjects: Vec<_> = engine
         .store(|store| {
             let folder = store.folder_named(account, folder).unwrap().unwrap();
-            store.list_folder(folder.id).unwrap()
+            store.list_folder(folder.id, ALL).unwrap()
         })
         .into_iter()
         .filter_map(|row| row.subject)
@@ -341,7 +341,7 @@ async fn actions_during_the_first_download_do_not_wait_for_it() {
     let (read, moved) = engine.store(|store| {
         let large = store.folder_named(account, "Large").unwrap().unwrap().id;
         let inbox = store.folder_named(account, "INBOX").unwrap().unwrap().id;
-        let rows = store.list_folder(large).unwrap();
+        let rows = store.list_folder(large, ALL).unwrap();
         store.set_flags(rows[0].id, Some(true), None).unwrap();
         assert!(store.move_to_folder(rows[1].id, inbox).unwrap());
         (rows[0].subject.clone(), rows[1].subject.clone().unwrap())
@@ -370,7 +370,7 @@ async fn actions_during_the_first_download_do_not_wait_for_it() {
     .await;
     engine.store(|store| {
         let large = store.folder_named(account, "Large").unwrap().unwrap().id;
-        let rows = store.list_folder(large).unwrap();
+        let rows = store.list_folder(large, ALL).unwrap();
         assert!(rows.iter().all(|row| row.seen == (row.subject == read)));
     });
     let log = world.imap.state().log.clone();
@@ -498,19 +498,22 @@ async fn mail_from_files_stays_here_and_never_reaches_the_server() {
         file("c.eml", "only words".into()),
         file(
             "d.vcf",
-            "BEGIN:VCARD\nFN:Zoe\nEMAIL:zoe@example.test\nEND:VCARD".into(),
+            "BEGIN:VCARD\nFN:Zoe\nEMAIL:zoe@example.test\nEND:VCARD\n\
+             BEGIN:VCARD\nFN:Only a phone\nTEL:1\nEND:VCARD"
+                .into(),
         ),
         world.directory.join("missing.eml"),
     ];
     let done = engine.import(account, files.clone()).await.unwrap();
     let counts = (done.messages, done.contacts, done.known, done.unreadable);
     assert_eq!(counts, (3, 1, 0, 2));
+    assert_eq!(done.no_address, 1);
     let again = engine.import(account, files).await.unwrap();
     assert_eq!((again.messages, again.contacts, again.known), (0, 0, 4));
 
     let folder = |name: &str| engine.store(|store| store.folder_named(account, name).unwrap());
     let imported = folder("Imported").unwrap();
-    let rows = engine.store(|store| store.list_folder(imported.id).unwrap());
+    let rows = engine.store(|store| store.list_folder(imported.id, ALL).unwrap());
     let plan = rows
         .iter()
         .find(|row| row.subject.as_deref() == Some("plan"))
@@ -585,6 +588,42 @@ async fn actions_reach_the_server_and_never_bounce_back() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_held_move_waits_for_its_time_and_can_be_taken_back() {
+    let world = World::new().await;
+    world.imap.state().add_folder("Archive", "\\Archive");
+    world.imap.state().deliver("INBOX", mail("one"));
+    let engine = world.engine();
+    let mut events = engine.events();
+    let account = world.add(&engine, "me@example.test").await;
+    pass_over(&mut events, account).await;
+    let id = only_message(&engine, account);
+    let inbox = engine.store(|store| store.folder_of(id).unwrap().unwrap());
+    let move_until = |until| {
+        engine.store(|store| {
+            assert!(store.move_to_role(id, FolderRole::Archive).unwrap());
+            store.hold_move(id, until).unwrap();
+        });
+    };
+
+    // A pass in the meantime neither moves the message nor brings it back into the list.
+    move_until(i64::MAX);
+    engine.sync(account);
+    pass_over(&mut events, account).await;
+    assert!(subjects(&engine, account, "INBOX").is_empty());
+    assert_eq!(world.imap.state().uids("INBOX").len(), 1);
+    assert!(engine.store(|store| store.undo_move(id, inbox, 0).unwrap()));
+    assert_eq!(subjects(&engine, account, "INBOX"), ["one"]);
+
+    move_until(1);
+    engine.flush(account);
+    until("the message is in the archive", || {
+        subjects(&engine, account, "Archive") == ["one"]
+    })
+    .await;
+    assert!(world.imap.state().uids("INBOX").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_folder_is_not_deleted_before_the_mail_moved_out_of_it_has_left() {
     let world = World::new().await;
     world.imap.state().add_folder("Projects", "");
@@ -595,7 +634,7 @@ async fn a_folder_is_not_deleted_before_the_mail_moved_out_of_it_has_left() {
     pass_over(&mut events, account).await;
     let folder = |name| engine.store(|store| store.folder_named(account, name).unwrap().unwrap());
     let (projects, inbox) = (folder("Projects").id, folder("INBOX").id);
-    let id = engine.store(|store| store.list_folder(projects).unwrap()[0].id);
+    let id = engine.store(|store| store.list_folder(projects, ALL).unwrap()[0].id);
 
     // The list has moved it already, the server has not heard of it yet.
     assert!(engine.store(|store| store.move_to_folder(id, inbox).unwrap()));
@@ -701,7 +740,7 @@ async fn sent_mail_goes_out_once_and_is_filed() {
     .await;
     let old = engine.store(|store| {
         let folder = store.folder_named(account, "Drafts").unwrap().unwrap();
-        store.list_folder(folder.id).unwrap()[0].id
+        store.list_folder(folder.id, ALL).unwrap()[0].id
     });
     engine
         .save_draft(account, &draft("better"), Some(old))
@@ -712,6 +751,99 @@ async fn sent_mail_goes_out_once_and_is_filed() {
     })
     .await;
     assert_eq!(world.imap.state().uids("Drafts").len(), 1);
+
+    // A sent message takes its draft away, but never another message that has the number now.
+    let (id, message_id) = engine.store(|store| {
+        let folder = store.folder_named(account, "Drafts").unwrap().unwrap();
+        let id = store.list_folder(folder.id, ALL).unwrap()[0].id;
+        (id, store.message(id).unwrap().unwrap().message_id)
+    });
+    let finished = |subject: &str, message_id| ComposedMessage {
+        draft: Some(StoredDraft { id, message_id }),
+        ..draft(subject)
+    };
+    assert!(message_id.is_some());
+    for (subject, message_id, left) in [
+        ("other", Some("<other@x>".into()), 1),
+        ("unnamed", None, 1),
+        ("finished", message_id, 0),
+    ] {
+        let sent = engine.send(account, finished(subject, message_id)).await;
+        assert_eq!(sent.unwrap(), SendResult::Sent);
+        until("the message is filed and its draft is looked at", || {
+            engine.store(|store| store.delivered_sends(account).unwrap().is_empty())
+        })
+        .await;
+        assert_eq!(world.imap.state().uids("Drafts").len(), left, "{subject}");
+    }
+    until("the draft is gone here too", || {
+        subjects(&engine, account, "Drafts").is_empty()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_travels_with_the_message_and_starts_when_it_is_sent() {
+    let world = World::new().await;
+    let engine = world.engine();
+    let mut events = engine.events();
+    let account = world.add(&engine, "me@example.test").await;
+    pass_over(&mut events, account).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let reminded = |subject: &str, remind_at| ComposedMessage {
+        remind_at: Some(remind_at),
+        ..draft(subject)
+    };
+    let (soon, later) = (now + 1500, now + 60_000);
+    let refused = engine.schedule(account, reminded("nowhere", later), soon);
+    assert!(refused.unwrap_err().to_string().contains("no Sent folder"));
+
+    world.imap.state().add_folder("Sent", "\\Sent");
+    engine.sync(account);
+    pass_over(&mut events, account).await;
+    engine.run().unwrap();
+    let refused = engine.schedule(account, reminded("too early", soon), later);
+    assert!(refused.is_err());
+    let due = |at| {
+        let due = engine.store(|store| store.take_due_follow_ups(at).unwrap());
+        let ids = due.into_iter().map(|row| row.subject.unwrap());
+        ids.collect::<Vec<_>>()
+    };
+
+    // Taken back, it has its reminder still, and leaves none behind.
+    let id = engine
+        .schedule(account, reminded("taken back", later), now + 30_000)
+        .unwrap();
+    let back = engine.cancel_send(id).unwrap().unwrap();
+    assert_eq!(back.message.remind_at, Some(later));
+
+    engine
+        .schedule(account, reminded("quote", later), now + 2000)
+        .unwrap();
+    until("the message is filed", || {
+        subjects(&engine, account, "Sent") == ["quote"]
+    })
+    .await;
+    assert!(due(later - 1).is_empty());
+    assert_eq!(due(later), ["quote"]);
+
+    // Writing again is what a person was reminded to do.
+    let quote = engine.store(|store| store.unanswered(None).unwrap().remove(0));
+    let context = engine.reply_context(quote.id).await.unwrap().unwrap();
+    let again = ComposedMessage {
+        in_reply_to: context.message_id.clone(),
+        references: context.message_id,
+        ..draft("again")
+    };
+    engine.send(account, again).await.unwrap();
+    assert!(
+        engine
+            .store(|store| store.unanswered(None).unwrap())
+            .is_empty()
+    );
 }
 
 /// Every file under the profile, the database and its journal included.
@@ -815,6 +947,29 @@ async fn an_unknown_delivery_is_never_repeated_and_a_schedule_can_be_taken_back(
     let back = engine.cancel_send(id).unwrap().unwrap();
     assert_eq!(back.message.subject, "changed my mind");
     assert_eq!(engine.cancel_send(id).unwrap(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_is_down_for_a_moment_does_not_stop_the_account() {
+    let world = World::new().await;
+    let engine = world.engine();
+    let mut events = engine.events();
+    let account = world.add(&engine, "me@example.test").await;
+    pass_over(&mut events, account).await;
+
+    world.imap.state().refusal = "[UNAVAILABLE] down for maintenance";
+    world.imap.state().refuse = Some("LOGIN");
+    world.imap.state().deliver("INBOX", mail("waited"));
+    engine.reconnect();
+    wait_for(&mut events, |event| {
+        matches!(event, Event::Connection { error: Some(_), .. })
+    })
+    .await;
+    world.imap.state().refuse = None;
+    until("the account tries again by itself", || {
+        subjects(&engine, account, "INBOX") == ["waited"]
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1112,7 +1267,7 @@ async fn an_invitation_is_answered_and_its_updates_keep_the_answer() {
     let account = world.add(&engine, "me@example.test").await;
     pass_over(&mut events, account).await;
     let folder = engine.store(|store| store.folder_named(account, "INBOX").unwrap());
-    let rows = engine.store(|store| store.list_folder(folder.unwrap().id).unwrap());
+    let rows = engine.store(|store| store.list_folder(folder.unwrap().id, ALL).unwrap());
     let message = rows[0].id;
     let look = |raw: &[u8]| engine.invitation(message, raw).unwrap().unwrap();
     let month = || engine.events_between(at(0, 0), at(30, 0)).unwrap();

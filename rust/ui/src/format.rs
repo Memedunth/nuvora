@@ -1,6 +1,9 @@
 //! How values read on screen. No DOM here, so plain tests cover it.
 
-use nuvora_core::view::{CalendarEvent, InboxRow, MailAccount, Rsvp};
+use nuvora_core::{
+    Address,
+    view::{CalendarEvent, InboxRow, MailAccount, Rsvp},
+};
 
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -83,6 +86,29 @@ pub fn message_time(date: Local, now: Local) -> String {
     }
 }
 
+/// The day and the time: `Today, 09:05`, `Thu, 3 Dec, 09:05`.
+pub fn day_and_time(date: Local, now: Local) -> String {
+    let day = match now.day_number - date.day_number {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ => {
+            let weekday = WEEKDAYS.get(date.weekday as usize).unwrap_or(&"");
+            format!("{weekday}, {}", message_time(date, now))
+        }
+    };
+    format!("{day}, {}", date.time())
+}
+
+/// Two addresses, and how many more there are.
+pub fn recipients(to: &[Address]) -> String {
+    let named: Vec<_> = to.iter().take(2).map(|to| to.address.as_str()).collect();
+    match to.len() {
+        0 => String::new(),
+        all @ 3.. => format!("to {} and {} more", named.join(", "), all - 2),
+        _ => format!("to {}", named.join(", ")),
+    }
+}
+
 /// When something was done: `today at 09:05`.
 pub fn past_time(date: Local, now: Local) -> String {
     let day = match now.day_number - date.day_number {
@@ -99,12 +125,20 @@ pub fn future_time(date: Local, now: Local) -> String {
     match date.day_number - now.day_number {
         ..=0 => format!("Today {time}"),
         1 => format!("Tomorrow {time}"),
-        2..7 => {
-            let weekday = WEEKDAYS.get(date.weekday as usize).unwrap_or(&"");
-            format!("{weekday} {time}")
-        }
-        _ => format!("{} {time}", date.day_month()),
+        _ => day_and_hour(date, now),
     }
+}
+
+/// `Wed 08:00`, and the date from a week on.
+pub fn day_and_hour(date: Local, now: Local) -> String {
+    let day = match date.day_number - now.day_number {
+        ..7 => WEEKDAYS
+            .get(date.weekday as usize)
+            .unwrap_or(&"")
+            .to_string(),
+        _ => date.day_month(),
+    };
+    format!("{day} {}", date.time())
 }
 
 /// When the quoted message was written. In UTC, because its reader may be anywhere.
@@ -141,6 +175,21 @@ pub fn snooze_times(now: i64) -> Vec<(&'static str, i64)> {
     ];
     times.retain(|(_, at)| *at > now);
     times
+}
+
+/// When a missing reply may be spoken about.
+pub fn reminder_times(now: i64) -> [(&'static str, i64); 3] {
+    [("Tomorrow morning", 1), ("In 3 days", 3), ("In a week", 7)]
+        .map(|(name, days)| (name, at_hour(now, days, 8)))
+}
+
+/// `No reply for 7 days`.
+pub fn silence(sent: Local, now: Local) -> String {
+    match now.day_number - sent.day_number {
+        ..=0 => "No reply yet".into(),
+        1 => "No reply for a day".into(),
+        days => format!("No reply for {days} days"),
+    }
 }
 
 /// The value of an `<input type="datetime-local">`.
@@ -279,6 +328,23 @@ pub fn sender(row: &InboxRow) -> String {
     person(&row.from_name, &row.from_address)
 }
 
+/// Who a row of the list is about: the sender, or the people your own message goes to.
+pub fn correspondent(row: &InboxRow) -> String {
+    match row.to.as_deref() {
+        None => sender(row),
+        Some([]) => "(no recipient)".into(),
+        Some(people) => format!("To {}", people.join(", ")),
+    }
+}
+
+/// The letter for the avatar of that row.
+pub fn row_initial(row: &InboxRow) -> String {
+    match row.to.as_deref() {
+        None => initial(&sender(row)),
+        Some(people) => initial(people.first().map_or("", String::as_str)),
+    }
+}
+
 pub fn person(name: &Option<String>, address: &Option<String>) -> String {
     let name = filled(name).or_else(|| filled(address));
     name.unwrap_or("(unknown sender)").to_owned()
@@ -316,14 +382,31 @@ pub fn marked(excerpt: &str) -> Vec<(String, bool)> {
     parts
 }
 
+/// Whether a message brings its own look. One that does not can take the colours of the theme.
+pub fn is_designed(html: Option<&str>) -> bool {
+    const LOOK: [&str; 5] = ["color", "background", "<style", "<table", "<font"];
+    let html = html.unwrap_or_default().to_ascii_lowercase();
+    LOOK.iter().any(|look| html.contains(look))
+}
+
 /// The document inside the message frame. The frame itself allows no script, form or
 /// navigation; this policy also keeps every remote address out until a person asks for it.
-pub fn message_document(html: Option<&str>, text: Option<&str>, remote_images: bool) -> String {
+///
+/// `dark` is for a message without a look of its own, see [`is_designed`].
+pub fn message_document(
+    html: Option<&str>,
+    text: Option<&str>,
+    remote_images: bool,
+    dark: bool,
+) -> String {
     const STYLE: &str = "html{color-scheme:light}\
         body{margin:0;padding:12px 16px;font:14px/1.5 -apple-system,BlinkMacSystemFont,\"Segoe UI\",\
         Roboto,sans-serif;color:#2b2f36;background:#fff;word-break:break-word;overflow-wrap:anywhere}\
-        img{max-width:100%;height:auto}table{max-width:100%}a{color:#4c8dff}\
+        img{max-width:100%;height:auto}table{max-width:100%}a{color:#275ee4}\
         .nv-plain{white-space:pre-wrap;font:inherit;margin:0}";
+    // The surface, ink and action colours of the dark theme.
+    const DARK: &str = "html{color-scheme:dark}\
+        body{color:#e7edf4;background:#151d25}a{color:#8aaaff}";
     // Where a link leads, as a browser shows it. Important rules of the first layer win over
     // every rule of the message, so a sender cannot hide or change the address.
     const LINKS: &str = "@layer nuvora{a[href]:is(:hover,:focus)::after{\
@@ -333,6 +416,7 @@ pub fn message_document(html: Option<&str>, text: Option<&str>, remote_images: b
         font:12px/1.4 sans-serif!important;color:#fff!important;background:#2b2f36!important;\
         text-decoration:none!important;white-space:nowrap!important;overflow:hidden!important;\
         text-overflow:ellipsis!important}}";
+    let dark = if dark { DARK } else { "" };
     let images = if remote_images {
         "data: https:"
     } else {
@@ -350,7 +434,7 @@ pub fn message_document(html: Option<&str>, text: Option<&str>, remote_images: b
         "<!doctype html><html><head><meta charset=\"utf-8\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
          img-src {images}; style-src 'unsafe-inline'; font-src data:; form-action 'none'\">\
-         <base target=\"_blank\"><style>{LINKS}{STYLE}</style></head><body>{body}</body></html>"
+         <base target=\"_blank\"><style>{LINKS}{STYLE}{dark}</style></head><body>{body}</body></html>"
     )
 }
 
@@ -376,6 +460,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_message_without_a_look_follows_the_theme() {
+        assert!(!is_designed(None));
+        assert!(!is_designed(Some("<div dir=\"ltr\">Hi<br>there</div>")));
+        assert!(is_designed(Some("<p STYLE=\"Color:#111\">Hi</p>")));
+        assert!(is_designed(Some("<TABLE><tr><td>Hi</td></tr></TABLE>")));
+        let dark = |dark| message_document(None, Some("Hi"), false, dark);
+        assert!(dark(true).contains("color-scheme:dark"));
+        assert!(!dark(false).contains("color-scheme:dark"));
+    }
+
+    #[test]
+    fn many_recipients_are_counted() {
+        let to: Vec<_> = ["a@x.test", "b@x.test", "c@x.test", "d@x.test"]
+            .map(|address| Address {
+                name: None,
+                address: address.into(),
+            })
+            .into();
+        assert_eq!(recipients(&to[..0]), "");
+        assert_eq!(recipients(&to[..2]), "to a@x.test, b@x.test");
+        assert_eq!(recipients(&to), "to a@x.test, b@x.test and 2 more");
+    }
+
+    #[test]
     fn next_week_is_the_coming_monday_and_never_today() {
         assert_eq!([0, 1, 2, 6].map(to_monday), [1, 7, 6, 2]);
     }
@@ -398,6 +506,10 @@ mod tests {
         assert_eq!(message_time(now, now), "09:05");
         assert_eq!(message_time(local(2026, 11, 3, 81), now), "3 Dec");
         assert_eq!(message_time(local(2025, 11, 3, -284), now), "3 Dec 2025");
+        assert_eq!(day_and_time(now, now), "Today, 09:05");
+        let day = |year, before| day_and_time(local(year, 11, 3, before), now);
+        assert!(day(2026, 81).ends_with(", 3 Dec, 09:05"));
+        assert!(day(2025, -284).ends_with(", 3 Dec 2025, 09:05"));
         assert_eq!(past_time(now, now), "today at 09:05");
         assert_eq!(past_time(local(2026, 11, 3, 81), now), "on 3 Dec at 09:05");
         let future = |days: i64| future_time(local(2026, 11, 22, 100 + days), now);
@@ -472,14 +584,14 @@ mod tests {
 
     #[test]
     fn a_plain_message_cannot_add_markup_and_remote_images_wait() {
-        let document = message_document(None, Some("a < b & <img src=x>"), false);
+        let document = message_document(None, Some("a < b & <img src=x>"), false, false);
         assert!(
             document.contains("a &lt; b &amp; &lt;img src=x>"),
             "{document}"
         );
         assert!(document.contains("img-src data:;"));
         let html = "<p>x</p>";
-        assert!(message_document(Some(html), None, true).contains("img-src data: https:;"));
+        assert!(message_document(Some(html), None, true, false).contains("img-src data: https:;"));
         for remote in [
             "<img src=\"https://a.test/x\">",
             "<td background = 'HTTP://a.test'>",

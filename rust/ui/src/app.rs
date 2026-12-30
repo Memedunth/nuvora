@@ -13,9 +13,10 @@ use crate::{
     progress::SyncProgress,
     reading::Conversation,
     search::{Files, Filters, Preview},
-    select::{BulkBar, ContextMenu, Menu, Selection, SnoozeBar},
+    select::{BulkBar, ContextMenu, Menu, Selection, SnoozeBar, Undo, UndoAction},
     sidebar::{self, Sidebar},
     theme,
+    tour::Tour,
     updates::{self, UpdateBar},
 };
 use leptos::{ev, html, prelude::*, task::spawn_local};
@@ -29,7 +30,12 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     time::Duration,
 };
+use wasm_bindgen::{JsCast, closure::Closure};
 
+/// How many rows a list has at first.
+const PAGE: usize = 500;
+/// More than any list has. JavaScript counts exactly up to 2^53, and this is a round number.
+const WHOLE: usize = 1_000_000_000;
 /// Synchronization reports often. Lists reload at most this often.
 const REFRESH: Duration = Duration::from_millis(500);
 /// A search starts when the typing pauses.
@@ -38,7 +44,16 @@ pub const TYPING: Duration = Duration::from_millis(200);
 /// Run `then` once the new elements are on the page. Not an animation frame: a window that is
 /// hidden or minimized draws none.
 pub fn soon(then: impl FnOnce() + 'static) {
-    set_timeout(then, Duration::ZERO);
+    after(Duration::ZERO, then);
+}
+
+/// Run something later, also when the component that asked is gone by then. A timer of the
+/// framework ends with its component.
+pub fn after(wait: Duration, then: impl FnOnce() + 'static) {
+    let wait = i32::try_from(wait.as_millis()).unwrap_or(i32::MAX);
+    let then = Closure::once_into_js(then);
+    let _ =
+        window().set_timeout_with_callback_and_timeout_and_arguments_0(then.unchecked_ref(), wait);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,7 +85,10 @@ pub struct Mail {
     pub refused: RwSignal<Option<String>>,
     /// Something worth knowing that is not a failure.
     pub notice: RwSignal<Option<String>>,
+    /// The row that was chosen in the list.
     pub open: RwSignal<Option<i64>>,
+    /// The message whose text is on screen: any one of the conversation.
+    pub expanded: RwSignal<Option<i64>>,
     pub selection: RwSignal<Selection>,
     pub menu: RwSignal<Option<Menu>>,
     /// Messages that wait for a person to pick the time they come back.
@@ -93,6 +111,8 @@ pub struct Mail {
     pub composing: RwSignal<Option<Draft>>,
     /// The message just sent, while it can be taken back.
     pub leaving: RwSignal<Option<Leaving>>,
+    /// The last move or snooze, while it can be taken back.
+    pub undo: RwSignal<Option<Undo>>,
     /// Messages that are not delivered.
     pub unsent: RwSignal<Vec<UnsentSend>>,
     pub update: RwSignal<AppUpdate>,
@@ -101,12 +121,16 @@ pub struct Mail {
     /// The texts it is writing now, by their number.
     pub writing: StoredValue<HashMap<u32, RwSignal<String>>>,
     pub window: RwSignal<Window>,
+    /// Which of the first tips is on screen.
+    pub tour: RwSignal<Option<usize>>,
     /// The sidebar is open in a narrow window, where it takes the place of everything else.
     pub places: RwSignal<bool>,
     /// The sidebar shows only the icons.
     pub slim: RwSignal<bool>,
     /// The clock of the last reload, so all rows agree on what "today" is.
     pub now: RwSignal<i64>,
+    /// How many rows the list asks for. It grows while a person scrolls down.
+    limit: StoredValue<usize>,
     /// Counts list requests: an answer to an earlier one is out of date.
     request: StoredValue<u64>,
     waiting: StoredValue<bool>,
@@ -129,6 +153,7 @@ impl Mail {
             refused: RwSignal::new(None),
             notice: RwSignal::new(None),
             open: RwSignal::new(None),
+            expanded: RwSignal::new(None),
             selection: RwSignal::default(),
             menu: RwSignal::new(None),
             snoozing: RwSignal::default(),
@@ -144,14 +169,17 @@ impl Mail {
             events: Trigger::new(),
             composing: RwSignal::new(None),
             leaving: RwSignal::new(None),
+            undo: RwSignal::new(None),
             unsent: RwSignal::default(),
             update: RwSignal::default(),
             assistant: RwSignal::new(false),
             writing: StoredValue::default(),
             window: RwSignal::default(),
+            tour: RwSignal::new(None),
             places: RwSignal::new(false),
             slim: RwSignal::new(sidebar::load_slim()),
             now: RwSignal::new(js_sys::Date::now() as i64),
+            limit: StoredValue::new(PAGE),
             request: StoredValue::new(0),
             waiting: StoredValue::new(false),
         }
@@ -162,6 +190,7 @@ impl Mail {
         if self.scope.get_untracked() == scope && !self.searching_untracked() {
             return;
         }
+        self.limit.set_value(PAGE);
         self.scope.set(scope);
         self.query.set(String::new());
         self.filters.set(SearchFilters::default());
@@ -215,53 +244,71 @@ impl Mail {
         self.query.set(text.to_owned());
         self.load.set(Load::Loading);
         self.selection.set(Selection::default());
-        set_timeout(
-            {
-                let text = text.to_owned();
-                move || {
-                    if self.query.with_untracked(|query| *query == text) {
-                        self.load_rows();
-                    }
-                }
-            },
-            TYPING,
-        );
+        let text = text.to_owned();
+        after(TYPING, move || {
+            if self.query.with_untracked(|query| *query == text) {
+                self.load_rows();
+            }
+        });
     }
 
     /// Ask for the list again. What is on screen stays until the answer is here.
     pub fn load_rows(self) {
+        spawn_local(self.fetch_rows());
+    }
+
+    /// The list may go on after the rows that are here.
+    pub fn has_more(self) -> bool {
+        let shown = self.rows.with(Vec::len);
+        self.query.with(String::is_empty) && shown >= self.limit.get_value()
+    }
+
+    /// Ask for more rows, twice as many each time: the end of a long list is a few steps away.
+    pub fn load_more(self) {
+        let more = self.limit.get_value().saturating_mul(2);
+        self.limit.set_value(more);
+        self.load_rows();
+    }
+
+    /// Every row of the list.
+    pub async fn whole_list(self) {
+        if untrack(move || self.has_more()) {
+            self.limit.set_value(WHOLE);
+            self.fetch_rows().await;
+        }
+    }
+
+    async fn fetch_rows(self) {
         let (scope, query) = (self.scope.get_untracked(), self.query.get_untracked());
         let (filters, files) = (self.filters.get_untracked(), self.files.get_untracked());
         let request = self.request.get_value() + 1;
         self.request.set_value(request);
-        spawn_local(async move {
-            let mut hits = Vec::new();
-            let answer = if query.is_empty() {
-                host::messages(scope).await
-            } else if files {
-                let found = host::search_files(query, filters).await;
-                found.map(|found| {
-                    hits = found;
-                    Vec::new()
-                })
-            } else {
-                host::search(query, filters).await
-            };
-            if self.request.get_value() != request {
-                return;
+        let mut hits = Vec::new();
+        let answer = if query.is_empty() {
+            host::messages(scope, self.limit.get_value()).await
+        } else if files {
+            let found = host::search_files(query, filters).await;
+            found.map(|found| {
+                hits = found;
+                Vec::new()
+            })
+        } else {
+            host::search(query, filters).await
+        };
+        if self.request.get_value() != request {
+            return;
+        }
+        self.now.set(js_sys::Date::now() as i64);
+        match answer {
+            Ok(rows) => {
+                self.rows.set(rows);
+                self.hits.set(hits);
+                self.error.set(None);
+                self.forget_gone();
             }
-            self.now.set(js_sys::Date::now() as i64);
-            match answer {
-                Ok(rows) => {
-                    self.rows.set(rows);
-                    self.hits.set(hits);
-                    self.error.set(None);
-                    self.forget_gone();
-                }
-                Err(error) => self.error.set(Some(error)),
-            }
-            self.load.set(Load::Ready);
-        });
+            Err(error) => self.error.set(Some(error)),
+        }
+        self.load.set(Load::Ready);
     }
 
     /// A message that left the list is not chosen any more.
@@ -299,14 +346,11 @@ impl Mail {
             return;
         }
         self.waiting.set_value(true);
-        set_timeout(
-            move || {
-                self.waiting.set_value(false);
-                self.load_accounts();
-                self.load_rows();
-            },
-            REFRESH,
-        );
+        after(REFRESH, move || {
+            self.waiting.set_value(false);
+            self.load_accounts();
+            self.load_rows();
+        });
     }
 
     /// Run an action. The host announces what changed, so success needs nothing here.
@@ -390,6 +434,7 @@ pub fn App() -> impl IntoView {
     let theme = theme::follow();
     let mail = Mail::new();
     let connection = RwSignal::new(Connection::default());
+    mail.watch_first_account();
 
     host::on("sync:progress", move |_: IgnoredAny| mail.refresh());
     host::on("mail:unsnoozed", move |_: IgnoredAny| mail.refresh());
@@ -424,11 +469,14 @@ pub fn App() -> impl IntoView {
         if removed.snoozed && !(inbox && mail.query.with_untracked(String::is_empty)) {
             return mail.refresh();
         }
+        let open = mail.open.get_untracked() == Some(removed.message_id);
+        let next = open.then(|| mail.after(removed.message_id)).flatten();
         mail.rows
             .update(|rows| rows.retain(|row| row.id != removed.message_id));
         mail.forget_gone();
-        if mail.open.get_untracked() == Some(removed.message_id) {
-            mail.open.set(None);
+        if open {
+            mail.open.set(next);
+            keys::keep_focus();
         }
         mail.refresh();
     });
@@ -445,6 +493,7 @@ pub fn App() -> impl IntoView {
         if document().has_focus().unwrap_or(true) {
             mail.compose(Draft {
                 to: letter.to,
+                cc: letter.cc,
                 subject: letter.subject.unwrap_or_default(),
                 ..Draft::new(mail.sender())
             });
@@ -488,6 +537,12 @@ pub fn App() -> impl IntoView {
         mail.accounts
             .with(|accounts| accounts.as_ref().map(Vec::is_empty))
     });
+    // A window has the attention for itself; the tip is there again when it closes.
+    let touring = Memo::new(move |_| {
+        mail.tour.get().is_some()
+            && mail.window.get() == Window::Closed
+            && mail.composing.with(Option::is_none)
+    });
     let content = move || match none.get() {
         _ if alone.is_some() => view! { <Alone mail /> }.into_any(),
         None => ().into_any(),
@@ -496,6 +551,9 @@ pub fn App() -> impl IntoView {
             <div class="inbox-shell">
                 <UpdateBar mail />
                 <Inbox mail />
+                <Show when=move || touring.get()>
+                    <Tour mail />
+                </Show>
             </div>
         }
         .into_any(),
@@ -505,6 +563,10 @@ pub fn App() -> impl IntoView {
         <AccountWindow mail connection theme />
         {move || mail.composing.get().map(|draft| view! { <Composer mail draft /> })}
         {move || mail.leaving.get().map(|sent| view! { <UndoBar mail sent /> })}
+        // It is always there: a screen reader reads what changes in it, not what comes with it.
+        <div role="status">
+            {move || mail.undo.get().map(|undo| view! { <UndoAction mail undo /> })}
+        </div>
         {move || mail.menu.get().map(|menu| view! { <ContextMenu menu open=mail.menu /> })}
         <SyncStatus connection />
         <SyncProgress mail />
@@ -541,7 +603,17 @@ fn Inbox(mail: Mail) -> impl IntoView {
                     (None, Some(message)) => view! { <Conversation mail message /> }.into_any(),
                     (None, None) => return None,
                 };
-                Some(view! { <aside class="reading-pane">{pane}</aside> })
+                Some(view! {
+                    <aside class="reading-pane">
+                        // In a narrow window the message covers the list with its banner.
+                        <div class="reading-pane__refused">
+                            {move || mail.refused.get().map(|text| view! {
+                                <Banner role="alert" text signal=mail.refused />
+                            })}
+                        </div>
+                        {pane}
+                    </aside>
+                })
             }}
         </div>
     }
@@ -594,7 +666,9 @@ fn Mails(mail: Mail, field: NodeRef<html::Input>, split: Signal<bool>) -> impl I
             </Show>
             {move || {
                 let ids = mail.snoozing.get();
-                (!ids.is_empty()).then(|| view! { <SnoozeBar mail ids /> })
+                (!ids.is_empty()).then(|| view! {
+                    <SnoozeBar mail ids leave=move |()| mail.snoozing.set(Vec::new()) />
+                })
             }}
             <Show when=move || choosing.get()>
                 <BulkBar mail />

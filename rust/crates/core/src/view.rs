@@ -14,6 +14,9 @@ pub struct InboxRow {
     pub subject: Option<String>,
     pub from_name: Option<String>,
     pub from_address: Option<String>,
+    /// Only for mail in Sent and Drafts: the names of the people it goes to, or their addresses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Vec<String>>,
     pub date: Option<i64>,
     pub seen: bool,
     pub flagged: bool,
@@ -21,6 +24,9 @@ pub struct InboxRow {
     pub snippet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snooze_until: Option<i64>,
+    /// Your own message: when to remind about it if nobody replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_at: Option<i64>,
     pub labels: Vec<String>,
     /// Only in search results: the text around the match, with `<mark>` and `</mark>` around the
     /// found words. Everything else in it is the sender's text, so it is never HTML.
@@ -152,6 +158,7 @@ pub struct AttachmentPreview {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Letter {
     pub to: String,
+    pub cc: String,
     pub subject: Option<String>,
 }
 
@@ -171,6 +178,9 @@ pub struct Contact {
     /// How much they have written, and when they did last.
     pub messages: i64,
     pub last_seen: Option<i64>,
+    /// Lines of a contact file that have no place here. The interface never gets them.
+    #[serde(skip)]
+    pub details: String,
 }
 
 /// How far the synchronization of an account is.
@@ -197,6 +207,10 @@ pub struct Settings {
     pub notify: bool,
     /// Ask once a day whether there is a newer version.
     pub updates: bool,
+    /// Say once a day what waits for a person.
+    pub summary: bool,
+    /// When, in minutes after midnight.
+    pub summary_at: u32,
     pub assistant: Assistant,
 }
 
@@ -294,6 +308,8 @@ impl Default for Settings {
             keep_running: false,
             notify: true,
             updates: true,
+            summary: false,
+            summary_at: 8 * 60 + 30,
             assistant: Assistant::default(),
         }
     }
@@ -572,6 +588,8 @@ pub struct Imported {
     pub events: usize,
     /// Here already.
     pub known: usize,
+    /// People in a contact file whom nobody can write to.
+    pub no_address: usize,
     /// Neither mail nor a contact, or damaged.
     pub unreadable: usize,
 }
@@ -621,6 +639,7 @@ pub struct Trackers {
 #[serde(rename_all = "camelCase")]
 pub struct MessageBody {
     pub id: i64,
+    pub to: Vec<Address>,
     pub body_html: Option<String>,
     pub body_text: Option<String>,
     pub fetched: bool,
@@ -647,6 +666,10 @@ pub struct LabelsChanged {
     pub message_id: i64,
     pub labels: Vec<String>,
 }
+
+/// How long a move can be taken back, in milliseconds. The host lets the server know of it later
+/// than that.
+pub const UNDO_MS: i64 = 8_000;
 
 /// `mail:removed`: the message left the list it was in.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

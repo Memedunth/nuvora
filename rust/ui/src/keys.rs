@@ -6,7 +6,7 @@ use crate::{
     draft::{Draft, Reply},
     host::Scope,
     modal::Modal,
-    select::Action,
+    select::{Action, Selection},
     theme,
 };
 use leptos::{ev, html, prelude::*};
@@ -69,7 +69,7 @@ const SHORTCUTS: [Shortcut; 14] = [
     shortcut(Command::Archive, "archive", "Archive", "e", "e"),
     shortcut(Command::Delete, "delete", "Move to Trash", "#", "#"),
     shortcut(Command::Read, "markRead", "Toggle read", "u", "I"),
-    shortcut(Command::Star, "star", "Toggle star", "s", "x"),
+    shortcut(Command::Star, "star", "Toggle star", "s", "s"),
     shortcut(Command::Compose, "compose", "New message", "c", "c"),
     shortcut(Command::Search, "search", "Search", "/", "/"),
     shortcut(
@@ -118,10 +118,14 @@ fn save(keys: &Keys) {
 }
 
 /// The key as a Latin keyboard has it. On a Ukrainian or Greek one the letters differ, but the
-/// place of the key is the same.
+/// place of the key is the same. Only Shift makes a capital, Caps Lock does not.
 fn latin(key: String, code: &str, shift: bool) -> String {
     if key.chars().count() != 1 || key.is_ascii() {
-        return key;
+        return match (key.len(), shift) {
+            (1, true) => key.to_ascii_uppercase(),
+            (1, false) => key.to_ascii_lowercase(),
+            _ => key,
+        };
     }
     match (code, shift) {
         ("BracketLeft", false) => "[".into(),
@@ -135,7 +139,7 @@ fn latin(key: String, code: &str, shift: bool) -> String {
     }
 }
 
-/// The arrows always work, unless a person gave them to something else.
+/// The arrows and `Delete` always work, unless a person gave them to something else.
 fn command(key: &str, keys: &Keys) -> Option<Command> {
     let bound = |shortcut: &&Shortcut| keys.get(shortcut.name).is_some_and(|bound| bound == key);
     let shortcut = SHORTCUTS.iter().find(bound);
@@ -143,7 +147,8 @@ fn command(key: &str, keys: &Keys) -> Option<Command> {
         let mut arrows = SHORTCUTS.iter().take(2);
         arrows.find(|shortcut| shortcut.key == key)
     });
-    shortcut.map(|shortcut| shortcut.command)
+    let shortcut = shortcut.map(|shortcut| shortcut.command);
+    shortcut.or_else(|| (key == "Delete").then_some(Command::Delete))
 }
 
 /// Give `key` to `name`. Returns the label of the command that had it.
@@ -173,6 +178,15 @@ fn step(ids: &[i64], open: Option<i64>, forward: bool) -> Option<i64> {
     next.and_then(|next| ids.get(next)).copied()
 }
 
+/// What opens when `gone` leaves the list: the next message, or the last one before it. A message
+/// that waits to leave with it is passed over, because opening marks as read.
+fn heir(ids: &[i64], gone: i64, leaving: impl Fn(i64) -> bool) -> Option<i64> {
+    let at = ids.iter().position(|id| *id == gone)?;
+    let stays = |id: &&i64| !leaving(**id);
+    let next = ids[at + 1..].iter().find(stays);
+    next.or_else(|| ids[..at].iter().rev().find(stays)).copied()
+}
+
 /// A field takes the letters, and a window or a menu has its own keys.
 fn busy(target: Option<web_sys::EventTarget>) -> bool {
     const BUSY: &str = "input:not([type=checkbox]), textarea, select, dialog, [role=menu]";
@@ -181,6 +195,26 @@ fn busy(target: Option<web_sys::EventTarget>) -> bool {
 }
 
 impl Mail {
+    pub fn after(self, gone: i64) -> Option<i64> {
+        let ids = self
+            .rows
+            .with_untracked(|rows| rows.iter().map(|row| row.id).collect::<Vec<_>>());
+        self.selection
+            .with_untracked(|chosen| heir(&ids, gone, |id| chosen.contains(id)))
+    }
+
+    /// One step back: first the selection, then what is open.
+    fn escape(self) {
+        if self.selection.with_untracked(|chosen| !chosen.is_empty()) {
+            self.selection.set(Selection::default());
+        } else if self.preview.get_untracked().is_some() {
+            self.preview.set(None);
+        } else if !present(".inline-reply") {
+            // An answer being written would go away with the message.
+            self.open.set(None);
+        }
+    }
+
     fn press(self, command: Command, field: NodeRef<html::Input>) {
         // What is selected, or else the open message.
         let targets = || {
@@ -205,8 +239,8 @@ impl Mail {
         match command {
             Command::Down | Command::Up => {
                 // Opening a draft would start writing.
-                if untrack(move || self.in_drafts()) {
-                    return;
+                if untrack(move || self.in_drafts()) || present(".attach-row") {
+                    return walk(command == Command::Down);
                 }
                 let ids = self
                     .rows
@@ -216,14 +250,14 @@ impl Mail {
                     soon(focus_open);
                 }
             }
-            Command::Reply => self.replying.set(open),
+            Command::Reply => self.replying.set(open.and(self.expanded.get_untracked())),
             Command::ReplyAll | Command::Forward => {
                 let kind = match command {
                     Command::Forward => Reply::Forward,
                     _ => Reply::All,
                 };
-                if let Some(open) = open {
-                    self.answer(open, kind, String::new());
+                if let Some(shown) = open.and(self.expanded.get_untracked()) {
+                    self.answer(shown, kind, String::new(), None);
                 }
             }
             Command::Archive => self.apply(Action::Move("archive"), targets()),
@@ -259,6 +293,30 @@ impl Mail {
     }
 }
 
+/// To the next row, or the one before, without opening it. From elsewhere, into the list.
+fn walk(forward: bool) {
+    let page = document();
+    let find = |selector: &str| page.query_selector(selector).ok().flatten();
+    let row = page
+        .active_element()
+        .and_then(|now| now.closest(".msg-row, .attach-row").ok().flatten());
+    let next = match row {
+        None => find(".msg-row[tabindex=\"0\"], .attach-row"),
+        // Not every message is on the page, and those that are have no fixed order there.
+        Some(row) => match row.get_attribute("aria-posinset") {
+            Some(at) => {
+                let at = at.parse::<i64>().unwrap_or(0) + if forward { 1 } else { -1 };
+                find(&format!(".msg-row[aria-posinset=\"{at}\"]"))
+            }
+            None if forward => row.next_element_sibling(),
+            None => row.previous_element_sibling(),
+        },
+    };
+    if let Some(next) = next {
+        let _ = next.unchecked_into::<web_sys::HtmlElement>().focus();
+    }
+}
+
 /// The focus goes with the open message, so a screen reader reads its row.
 fn focus_open() {
     let row = document()
@@ -270,25 +328,55 @@ fn focus_open() {
     }
 }
 
+/// The row that had the focus is gone, and the next key would start from nowhere.
+pub fn keep_focus() {
+    soon(|| {
+        let page = document();
+        if page.active_element() == page.body().map(Into::into) {
+            focus_open();
+        }
+    });
+}
+
+fn present(selector: &str) -> bool {
+    document().query_selector(selector).ok().flatten().is_some()
+}
+
 /// Listen for as long as the mail is on screen. `field` is where a search is typed.
 pub fn listen(mail: Mail, field: NodeRef<html::Input>) {
     let listener = window_event_listener(ev::keydown, move |event| {
         // `AltGr` is how some keyboards type `#` and `[`; it also reports `Ctrl` and `Alt`.
         let typed = event.get_modifier_state("AltGraph");
         let modified = event.meta_key() || (!typed && (event.ctrl_key() || event.alt_key()));
-        if modified
-            || event.is_composing()
+        if event.is_composing()
             || event.default_prevented()
             || busy(event.target())
-            || document()
-                .query_selector("dialog[open]")
-                .ok()
-                .flatten()
-                .is_some()
+            || present("dialog[open]")
         {
             return;
         }
         let key = latin(event.key(), &event.code(), event.shift_key());
+        let all = (event.ctrl_key() || event.meta_key()) && !event.alt_key() && key == "a";
+        if all && untrack(move || mail.sorting()) {
+            event.prevent_default();
+            mail.choose_all();
+        }
+        let back = (event.ctrl_key() || event.meta_key()) && !event.alt_key() && key == "z";
+        if back && mail.undo.with_untracked(Option::is_some) {
+            event.prevent_default();
+            mail.take_action_back();
+        }
+        if modified {
+            if event.ctrl_key() && matches!(key.as_str(), "ArrowDown" | "ArrowUp") {
+                event.prevent_default();
+                walk(key == "ArrowDown");
+            }
+            return;
+        }
+        if key == "Escape" {
+            event.prevent_default();
+            return mail.escape();
+        }
         if let Some(command) = mail.keys.with_untracked(|keys| command(&key, keys)) {
             event.prevent_default();
             mail.press(command, field);
@@ -424,6 +512,11 @@ mod tests {
         // The letter counts where there is one: here `a` is not where a Latin keyboard has it.
         assert_eq!(press("q", "KeyA", false), None);
         assert_eq!(press("К", "KeyR", true), None);
+        // Caps Lock turns the letters round, and only Shift counts.
+        assert_eq!(press("R", "KeyR", false), Some(Command::Reply));
+        assert_eq!(press("r", "KeyR", true), None);
+        assert_eq!(press("#", "Digit3", true), Some(Command::Delete));
+        assert_eq!(press("Delete", "Delete", false), Some(Command::Delete));
     }
 
     #[test]
@@ -431,10 +524,14 @@ mod tests {
         let mut keys = preset(|shortcut| shortcut.gmail);
         assert_eq!(command("j", &keys), Some(Command::Down));
         assert_eq!(command("ArrowDown", &keys), Some(Command::Down));
+        assert_eq!(command("s", &keys), Some(Command::Star));
         assert_eq!(bind(&mut keys, "star", "e"), Some("Archive"));
         assert_eq!(command("e", &keys), Some(Command::Star));
-        assert_eq!(command("x", &keys), None);
+        assert_eq!(command("s", &keys), None);
         assert_eq!(bind(&mut keys, "star", "e"), None);
+        assert_eq!(command("Delete", &keys), Some(Command::Delete));
+        assert_eq!(bind(&mut keys, "star", "Delete"), None);
+        assert_eq!(command("Delete", &keys), Some(Command::Star));
         assert!(usable("ї") && usable("Delete"));
         assert!(!usable("Shift") && !usable("Enter") && !usable(" "));
     }
@@ -449,5 +546,15 @@ mod tests {
         assert_eq!(step(&ids, Some(3), false), None);
         assert_eq!(step(&ids, Some(9), true), Some(3));
         assert_eq!(step(&[], None, true), None);
+    }
+
+    #[test]
+    fn the_next_message_opens_and_never_one_that_leaves_too() {
+        let ids = [4, 3, 2, 1];
+        assert_eq!(heir(&ids, 3, |_| false), Some(2));
+        assert_eq!(heir(&ids, 1, |_| false), Some(2));
+        assert_eq!(heir(&ids, 3, |id| id != 4), Some(4));
+        assert_eq!(heir(&ids, 3, |_| true), None);
+        assert_eq!(heir(&ids, 9, |_| false), None);
     }
 }

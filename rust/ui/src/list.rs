@@ -5,7 +5,8 @@ use crate::{
     format::{self, Local},
     host::{self, Scope},
     icons::{Glyph, Icon},
-    select::{Action, Choice, DRAGGED, Menu, MoveTo, READ, UNREAD},
+    select::{Action, Choice, DRAGGED, Menu, READ, UNREAD},
+    sidebar::lane_name,
 };
 use leptos::{ev, html, prelude::*};
 use nuvora_core::view::{FlagChanges, InboxRow, Lane};
@@ -13,27 +14,36 @@ use nuvora_core::view::{FlagChanges, InboxRow, Lane};
 pub const ROW_HEIGHT: usize = 72;
 /// Rows kept ready above and below, so a fast scroll does not show a gap.
 const SPARE: usize = 6;
+/// How far from the end of the rows the next ones are asked for.
+const AHEAD: usize = 100;
 
 /// What an empty list says, and what a person should know about it.
-fn empty(scope: Scope) -> (&'static str, Option<&'static str>) {
+fn empty(scope: Scope) -> (Icon, &'static str, Option<&'static str>) {
+    const COMES: Option<&str> = Some("New mail appears here by itself.");
     const KEYWORDS: Option<&str> =
         Some("Matched by English keywords in the subject and sender, on this machine only.");
-    let Scope::Lane(lane) = scope else {
-        return ("No messages yet.", None);
+    let lane = match scope {
+        Scope::Inbox(_) => Lane::Inbox,
+        Scope::Lane(lane) => lane,
+        _ => return (Icon::Folder, "No messages here.", None),
     };
-    match lane {
-        Lane::Inbox => ("The inbox is empty.", None),
-        Lane::Today => ("Nothing has arrived today.", None),
+    let (line, detail) = match lane {
+        Lane::Inbox => ("The inbox is empty.", COMES),
+        Lane::Today => ("Nothing has arrived today.", COMES),
         Lane::Waiting => ("Nothing is waiting on a reply.", None),
         Lane::Sent => ("Nothing sent yet.", None),
         Lane::Drafts => ("No drafts saved.", None),
-        Lane::Snoozed => ("Nothing is snoozed.", None),
+        Lane::Snoozed => (
+            "Nothing is snoozed.",
+            Some("A snoozed message waits here until its time comes."),
+        ),
         Lane::Mentions => ("No mail addressed directly to you.", None),
         Lane::Attachments => ("No mail with attachments.", None),
         Lane::Newsletters => ("No newsletters yet.", None),
         Lane::Purchases => ("No orders or receipts found.", KEYWORDS),
         Lane::Travel => ("No trips or bookings found.", KEYWORDS),
-    }
+    };
+    (lane_name(lane).1, line, detail)
 }
 
 /// The rows to render: `first..last`.
@@ -84,13 +94,16 @@ pub fn Nothing(mail: Mail) -> impl IntoView {
             }
             .into_any();
         }
-        let (line, detail) = match mail.query.with(String::is_empty) {
+        let (icon, line, detail) = match mail.query.with(String::is_empty) {
             true => empty(mail.scope.get()),
-            false => ("No results.", None),
+            false => (Icon::Mail, "No results.", None),
         };
         view! {
             <div class="inbox-state">
-                <span>{line}</span>
+                <span class="inbox-state__mark">
+                    <Glyph icon size=26 />
+                </span>
+                <span class="inbox-state__line">{line}</span>
                 {detail.map(|detail| view! { <span class="inbox-state__detail">{detail}</span> })}
             </div>
         }
@@ -144,6 +157,15 @@ fn Rows(mail: Mail) -> impl IntoView {
 
     let total = Memo::new(move |_| mail.rows.with(Vec::len));
     let shown = Memo::new(move |_| window_of(top.get(), height.get(), total.get()));
+    // The next rows are asked for before the last one is on screen.
+    Effect::new(move |asked: Option<usize>| {
+        let (total, last) = (total.get(), shown.get().1);
+        if last + AHEAD > total && asked != Some(total) && mail.has_more() {
+            mail.load_more();
+            return total;
+        }
+        asked.unwrap_or(0)
+    });
     let visible = move || {
         let (first, last) = shown.get();
         mail.rows.with(|rows| {
@@ -151,6 +173,19 @@ fn Rows(mail: Mail) -> impl IntoView {
             ids.skip(first).take(last - first).collect::<Vec<_>>()
         })
     };
+    // `Tab` stops once in the list: at the row that had the focus, else at the open message, and
+    // at the first row on screen when neither is there.
+    let focused = RwSignal::new(None::<i64>);
+    let stop = Memo::new(move |_| {
+        let (first, last) = shown.get();
+        let (focused, open) = (focused.get(), mail.open.get());
+        mail.rows.with(|rows| {
+            let near = rows.get(first..last).unwrap_or_default();
+            let here = |id: &i64| near.iter().any(|row| row.id == *id);
+            let top = || rows.get(top.get().div_ceil(ROW_HEIGHT)).map(|row| row.id);
+            focused.filter(here).or(open.filter(here)).or_else(top)
+        })
+    });
     view! {
         <div
             class="msg-list"
@@ -165,7 +200,7 @@ fn Rows(mail: Mail) -> impl IntoView {
                 format!("position: relative; height: {}px", total.get() * ROW_HEIGHT)
             }>
                 <For each=visible key=|(index, id)| (*index, *id) let:entry>
-                    <Row mail index=entry.0 id=entry.1 total />
+                    <Row mail index=entry.0 id=entry.1 total stop focused />
                 </For>
             </div>
         </div>
@@ -173,7 +208,15 @@ fn Rows(mail: Mail) -> impl IntoView {
 }
 
 #[component]
-fn Row(mail: Mail, index: usize, id: i64, total: Memo<usize>) -> impl IntoView {
+fn Row(
+    mail: Mail,
+    index: usize,
+    id: i64,
+    total: Memo<usize>,
+    stop: Memo<Option<i64>>,
+    focused: RwSignal<Option<i64>>,
+) -> impl IntoView {
+    let tab = move || if stop.get() == Some(id) { "0" } else { "-1" };
     // Only this row runs again when its message changes. While the list is being replaced the
     // place may hold another message for a moment; the row keeps its own until it is gone.
     let row = Memo::new(move |previous: Option<&Option<InboxRow>>| {
@@ -206,6 +249,10 @@ fn Row(mail: Mail, index: usize, id: i64, total: Memo<usize>) -> impl IntoView {
         })
     };
     let snoozed = is(|row| row.snooze_until.is_some());
+    let unanswered = Memo::new(move |_| {
+        let at = row.with(|row| row.as_ref().and_then(|row| row.remind_at));
+        at.is_some_and(|at| at <= mail.now.get())
+    });
     // Unread and starred are only colours on screen, so the name says them.
     let name = move || {
         let mut parts = Vec::new();
@@ -216,10 +263,13 @@ fn Row(mail: Mail, index: usize, id: i64, total: Memo<usize>) -> impl IntoView {
             parts.push("Starred".to_owned());
         }
         parts.extend([
-            get(format::sender)(),
+            get(format::correspondent)(),
             get(|row| format::subject(&row.subject))(),
         ]);
         parts.extend(time());
+        if unanswered.get() {
+            parts.push("No reply yet".to_owned());
+        }
         parts.join(", ")
     };
     let labels = move || {
@@ -241,7 +291,6 @@ fn Row(mail: Mail, index: usize, id: i64, total: Memo<usize>) -> impl IntoView {
     };
     let sorting = Memo::new(move |_| mail.sorting());
     let chosen = Memo::new(move |_| mail.selection.with(|chosen| chosen.contains(id)));
-    let account = Memo::new(move |_| row.with(|row| row.as_ref().map_or(0, |row| row.account_id)));
     let menu = move |event: web_sys::MouseEvent| {
         let choice =
             |label: &str, action| Choice::new(label, move || mail.apply(action, mail.targets(id)));
@@ -264,16 +313,9 @@ fn Row(mail: Mail, index: usize, id: i64, total: Memo<usize>) -> impl IntoView {
             ),
             choice("Archive", Action::Move("archive")),
         ];
-        if mail.scope.get_untracked() == Scope::Lane(Lane::Snoozed) {
-            choices.push(choice("Show again now", Action::Snooze(None)));
-        } else {
-            for (name, at) in format::snooze_times(js_sys::Date::now() as i64) {
-                choices.push(choice(&format!("Snooze: {name}"), Action::Snooze(Some(at))));
-            }
-            choices.push(Choice::new("Snooze: pick a time…", move || {
-                mail.snoozing.set(mail.targets(id));
-            }));
-        }
+        choices.extend(mail.snooze_choices("Snooze: ", mail.targets(id), move || {
+            mail.snoozing.set(mail.targets(id));
+        }));
         let sender = row.with_untracked(|row| row.as_ref()?.from_address.clone());
         let own = mail.accounts.with_untracked(|accounts| {
             let mut accounts = accounts.iter().flatten();
@@ -306,15 +348,21 @@ fn Row(mail: Mail, index: usize, id: i64, total: Memo<usize>) -> impl IntoView {
             class=("msg-row--selected", selected)
             class=("msg-row--checked", chosen)
             style=format!(
-                "position: absolute; left: 0; width: 100%; top: {}px; height: {ROW_HEIGHT}px",
-                index * ROW_HEIGHT,
+                "top: {}px; height: {}px",
+                index * ROW_HEIGHT + 1,
+                ROW_HEIGHT - 2,
             )
             role="listitem"
             aria-label=name
             aria-posinset=index + 1
-            aria-setsize=total
+            // -1 is "not known yet": there are more rows than are here.
+            aria-setsize=move || match mail.has_more() {
+                true => -1,
+                false => i64::try_from(total.get()).unwrap_or(-1),
+            }
             aria-current=move || selected.get().then_some("true")
-            tabindex="0"
+            tabindex=tab
+            on:focusin=move |_| focused.set(Some(id))
             draggable=move || sorting.get().to_string()
             on:dragstart=move |event| {
                 if let Some(data) = event.data_transfer() {
@@ -327,7 +375,14 @@ fn Row(mail: Mail, index: usize, id: i64, total: Memo<usize>) -> impl IntoView {
                     menu(event);
                 }
             }
-            on:click=move |_| mail.open_row(id)
+            on:click=move |event| {
+                let range = event.shift_key();
+                if sorting.get_untracked() && (range || event.ctrl_key() || event.meta_key()) {
+                    mail.choose(id, range);
+                } else {
+                    mail.open_row(id);
+                }
+            }
             on:keydown=move |event| {
                 // A key pressed on a button inside the row belongs to that button.
                 let own = event.target() == event.current_target();
@@ -337,10 +392,16 @@ fn Row(mail: Mail, index: usize, id: i64, total: Memo<usize>) -> impl IntoView {
                 }
             }
         >
-            <Show when=move || sorting.get()>
+            <span class="msg-row__face">
+                <span class="msg-row__avatar" style=colour aria-hidden="true">
+                    {get(format::row_initial)}
+                </span>
+                <Show when=move || sorting.get()>
                 <input
                     type="checkbox"
                     class="msg-row__select"
+                    tabindex=tab
+                    title="Select"
                     aria-label=move || {
                         format!("Select {}", get(|row| format::subject(&row.subject))())
                     }
@@ -352,14 +413,27 @@ fn Row(mail: Mail, index: usize, id: i64, total: Memo<usize>) -> impl IntoView {
                         event.target().set_checked(chosen.get_untracked());
                     }
                 />
-            </Show>
-            <span class="msg-row__stripe" style=colour aria-hidden="true"></span>
-            <span class="msg-row__avatar" style=colour aria-hidden="true">
-                {get(|row| format::initial(&format::sender(row)))}
+                </Show>
             </span>
             <span class="msg-row__body">
                 <span class="msg-row__top">
-                    <span class="msg-row__sender">{get(format::sender)}</span>
+                    <Show when=move || !seen.get()>
+                        <span class="msg-row__dot"></span>
+                    </Show>
+                    <span class="msg-row__sender">{get(format::correspondent)}</span>
+                    <Show when=move || flagged.get()>
+                        <Glyph icon=Icon::Star size=13 class="msg-row__star" />
+                    </Show>
+                    <Show when=move || attached.get()>
+                        <span
+                            class="msg-row__attach"
+                            title="Has attachments"
+                            role="img"
+                            aria-label="Has attachments"
+                        >
+                            <Glyph icon=Icon::Paperclip size=13 />
+                        </span>
+                    </Show>
                     <span class="msg-row__time">
                         <Show when=move || snoozed.get()>
                             <Glyph icon=Icon::Clock size=12 />
@@ -371,26 +445,23 @@ fn Row(mail: Mail, index: usize, id: i64, total: Memo<usize>) -> impl IntoView {
                     <span class="msg-row__subject">
                         {get(|row| format::subject(&row.subject))}
                     </span>
+                    <Show when=move || unanswered.get()>
+                        <span class="msg-row__unanswered">
+                            <Glyph icon=Icon::Bell size=12 />
+                            "No reply yet"
+                        </span>
+                    </Show>
                     {labels}
                 </span>
                 {snippet}
             </span>
-            <Show when=move || attached.get()>
-                <span
-                    class="msg-row__attach"
-                    title="Has attachments"
-                    role="img"
-                    aria-label="Has attachments"
-                >
-                    <Glyph icon=Icon::Paperclip size=13 />
-                </span>
-            </Show>
             // The row opens on a click; its buttons do not.
             <span class="msg-row__actions" on:click=move |event| event.stop_propagation()>
                 <button
                     type="button"
-                    class="msg-row__flag"
-                    class=("msg-row__flag--on", flagged)
+                    class="msg-row__action"
+                    class=("msg-row__action--on", flagged)
+                    tabindex=tab
                     aria-label=star
                     title=star
                     on:click=move |_| flag(FlagChanges {
@@ -398,42 +469,46 @@ fn Row(mail: Mail, index: usize, id: i64, total: Memo<usize>) -> impl IntoView {
                         ..FlagChanges::default()
                     })
                 >
-                    <Glyph icon=Icon::Star size=15 />
+                    <Glyph icon=Icon::Star />
                 </button>
                 <button
                     type="button"
-                    class="msg-row__read"
-                    class=("msg-row__read--unread", move || !seen.get())
+                    class="msg-row__action"
+                    tabindex=tab
                     aria-label=read
                     title=read
                     on:click=move |_| flag(FlagChanges {
                         seen: Some(!seen.get_untracked()),
                         ..FlagChanges::default()
                     })
-                ></button>
+                >
+                    <Glyph icon=Signal::derive(move || match seen.get() {
+                        true => Icon::Mail,
+                        false => Icon::MailOpen,
+                    }) />
+                </button>
                 <Show when=move || !mail.in_drafts()>
                     <button
                         type="button"
-                        class="msg-row__move"
+                        class="msg-row__action"
+                        tabindex=tab
                         aria-label="Archive"
                         title="Archive"
-                        on:click=move |_| mail.run(host::move_to(id, "archive"))
+                        on:click=move |_| mail.apply(Action::Move("archive"), vec![id])
                     >
-                        <Glyph icon=Icon::Inbox size=15 />
+                        <Glyph icon=Icon::Inbox />
                     </button>
                 </Show>
                 <button
                     type="button"
-                    class="msg-row__move"
+                    class="msg-row__action"
+                    tabindex=tab
                     aria-label="Delete"
                     title="Delete"
-                    on:click=move |_| mail.run(host::move_to(id, "trash"))
+                    on:click=move |_| mail.apply(Action::Move("trash"), vec![id])
                 >
-                    <Glyph icon=Icon::Trash size=15 />
+                    <Glyph icon=Icon::Trash />
                 </button>
-                <Show when=move || sorting.get()>
-                    {move || view! { <MoveTo mail id account=account.get() /> }}
-                </Show>
             </span>
         </div>
     }

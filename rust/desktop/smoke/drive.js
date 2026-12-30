@@ -177,6 +177,20 @@
     await until('the composer to close', () => !one('.compose__form'))
   }
 
+  // Nothing here reads the message again, so the mark comes from the window that shows it.
+  async function openWindow() {
+    row('Design review').click()
+    await bodyShows('Please review the layout.')
+    row('Design review').querySelector('[aria-label="Mark as unread"]').click()
+    await until('the unread message', () =>
+      row('Design review').querySelector('[aria-label="Mark as read"]')
+    )
+    await click('the window button', () => one('.icon-btn[aria-label="Open in window"]'))
+    await until('the message to be read in its own window', () =>
+      row('Design review').querySelector('[aria-label="Mark as unread"]')
+    )
+  }
+
   const ruleText = 'When Subject contains “design”: mark as read'
 
   // The rule stays for the second launch.
@@ -333,9 +347,33 @@
     await until('the download to stop', () => !one('.sync-progress'))
   }
 
+  // The message that was chosen opens, not the newest of its conversation, and it is in sight.
+  async function openOlder() {
+    await openFolder('Letters')
+    // The hidden window on Linux has no size: only the first few rows are there.
+    await click('an older letter', () => row('Letter 197'))
+    await until('the chosen letter', () => {
+      const messages = all('.thread-msg')
+      const list = one('.thread-view__messages')?.getBoundingClientRect()
+      const chosen = messages[3]
+      return (
+        messages.length === 200 &&
+        messages.findIndex((e) => e.matches('.thread-msg--open')) === 3 &&
+        chosen.querySelector('.msg-body__frame') &&
+        (!list.height || Math.abs(chosen.getBoundingClientRect().top - list.top) < 2)
+      )
+    })
+  }
+
   async function firstLaunch() {
     await addAccount('me@example.test', 'imap', ports[0])
     await showing('Design review', 'Roadmap notes')
+    // The tips come with the first account, and go for good.
+    await until('the first tip', () => named('.tour__title', 'Your mail, in one list'))
+    one('.tour__next').click()
+    await until('the second tip', () => named('.tour__title', 'Lanes sort the mail for you'))
+    one('.tour__skip').click()
+    await until('the tips to go', () => !one('.tour'))
     await stopDownload()
     await until('the exported theme', () => document.documentElement.dataset.theme === 'dark')
 
@@ -353,9 +391,16 @@
 
     row('Roadmap notes').click()
     await bodyShows('The notes are here.')
-    row('Roadmap notes').querySelector('[aria-label="Archive"]').click()
+    await until('one stop for Tab in the list', () => all('.msg-row[tabindex="0"]').length === 1)
+    const archive = () => row('Roadmap notes').querySelector('[aria-label="Archive"]').click()
+    archive()
+    await showing('Design review')
+    await click('the way back', () => named('.undo-bar__btn', 'Undo'))
+    await showing('Design review', 'Roadmap notes')
+    archive()
     await showing('Design review')
 
+    await openWindow()
     await sortMail()
     await chooseSettings()
     await connectAssistant()
@@ -371,6 +416,7 @@
     one('.compose__send[type="submit"]').click()
 
     await click('the account', () => named('.sidebar__label', 'me@example.test'))
+    await openOlder()
     await openFolder('Archive')
     await showing('Roadmap notes')
     await openFolder('Drafts')
@@ -381,6 +427,12 @@
     // Sending waits for the undo time; then the copy goes to the Sent folder.
     await openFolder('Sent')
     await showing('Smoke answer')
+    const whom = row('Smoke answer').querySelector('.msg-row__sender').textContent
+    if (!whom.startsWith('To ')) throw new Error(`a sent message is shown as from ${whom}`)
+    row('Smoke answer').click()
+    await click('the reminder', () => named('.thread-msg .remind', 'Remind me'))
+    await click('three days', () => [...document.querySelectorAll('.inbox-ctxmenu__item')].find((item) => item.textContent.startsWith('In 3 days')))
+    await until('the reminder to be kept', () => one('.thread-msg .remind--on'))
 
     await openTab('General')
     await click('the system theme', () => themeButton('System'))
@@ -408,6 +460,10 @@
     await everyDay()
     await click('the new event', () => named('.cal-new', 'New event'))
     await type('.cal-modal input[placeholder="Add a title"]', 'Lunch')
+    const [from, to] = all('.cal-modal input[type="time"]')
+    from.value = '08:15'
+    from.dispatchEvent(new Event('input', { bubbles: true }))
+    if (to.value !== '09:15') throw new Error(`the end does not follow the start: ${to.value}`)
     one('.cal-modal button[type="submit"]').click()
     await until('the event', () => named('.cal-card__title', 'Lunch'))
     named('.cal-card__title', 'Lunch').closest('button').click()
@@ -447,11 +503,10 @@
     await openFolder('Archive')
     await showing('Roadmap notes')
     row('Roadmap notes').querySelector('.msg-row__select').click()
-    const target = await until('the folder to move to', () =>
-      all('.inbox-bulkbar__move option').find((e) => e.textContent === 'Projects')
+    await click('the button that moves them', () =>
+      one('.inbox-bulkbar [aria-label="Move to folder"]')
     )
-    target.parentElement.value = target.value
-    target.parentElement.dispatchEvent(new Event('change', { bubbles: true }))
+    await click('the folder to move to', () => named('[role="menuitem"]', 'Projects'))
     await until('the archive to be empty', () => !row('Roadmap notes'))
     if (one('.inbox-bulkbar')) throw new Error('a message that is gone is still selected')
     await openFolder('Projects')
@@ -469,7 +524,13 @@
     await click('the account', () => named('.sidebar__label', 'me@example.test'))
     await openFolder('Projects')
     await showing('Roadmap notes')
-    await menu(row('Roadmap notes'), 'Archive')
+    // From where it is read.
+    row('Roadmap notes').click()
+    await click('the button that moves it', () =>
+      one('.thread-view__filing [aria-label="Move to folder"]')
+    )
+    await click('the folder Archive', () => named('[role="menuitem"]', 'Archive'))
+    await until('the message to close', () => !one('.reading-pane'))
     await openFolder('Archive')
     await showing('Roadmap notes')
     await menu(named('.sidebar__folder-name', 'Projects').closest('button'), 'Delete…')
@@ -491,7 +552,7 @@
     choose('Look for', 'Files')
     await click('the file', () => one('.attach-row [aria-label="Preview plan.txt"]'))
     await until('the text of the file', () =>
-      one('.attach-preview__text')?.textContent.includes('Ship the search.')
+      one('.attach-preview__text')?.textContent.includes('Ship the search. Знайди.')
     )
     choose('Folder', 'INBOX')
     await until('no file in another folder', () => !one('.attach-row'))
@@ -520,6 +581,7 @@
     if (notify().checked) throw new Error('the settings were not kept')
     one('.compose__close').click()
     await showing('Design review', 'Old mailbox')
+    if (one('.tour')) throw new Error('the tips came again')
     row('Old mailbox').click()
     await bodyShows('Fetched over POP3.')
     row('Design review').click()
@@ -578,8 +640,11 @@
       () => document.activeElement === open() || getComputedStyle(open()).visibility === 'hidden'
     )
     await until('its text', () => one('.thread-msg__actions'))
+    const had = document.activeElement
     press('к', 'KeyR')
-    await until('the reply field', () => one('.inline-reply__text'))
+    await until('the reply field', () => document.activeElement.matches('.inline-reply__text'))
+    press('Escape', 'Escape')
+    await until('the focus to come back', () => document.activeElement === had)
   }
 
   // The queue needs no server: a message is on disk first, and it can be taken back.

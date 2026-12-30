@@ -13,7 +13,7 @@ use nuvora_core::{
         DriveFile, FlagChanges, FlagsChanged, Imported, InboxRow, Invitation, LabelsChanged, Lane,
         MailAccount, ManualAccount, MessageBody, OnlineCalendar, PickedFile, Removed, ReplyContext,
         Rsvp, Rule, RuleAction, RuleCondition, RuleRun, RuleValue, SendState, Server, Signature,
-        Template, UnsentSend,
+        Template, UNDO_MS, UnsentSend,
     },
 };
 use nuvora_imap::{Error as ImapError, ImapClient};
@@ -32,7 +32,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, State, WebviewWindow};
 
@@ -332,23 +332,24 @@ pub fn list_lane(
     mail: State<'_, Mail>,
     lane: Lane,
     account_id: Option<i64>,
+    limit: usize,
 ) -> Result<Vec<InboxRow>> {
     mail.engine
-        .store(|store| store.list_lane(lane, account_id, store.today_start()?))
+        .store(|store| store.list_lane(lane, account_id, store.today_start()?, limit))
         .map_err(text)
 }
 
 #[tauri::command(async)]
-pub fn list_folder(mail: State<'_, Mail>, folder_id: i64) -> Result<Vec<InboxRow>> {
+pub fn list_folder(mail: State<'_, Mail>, folder_id: i64, limit: usize) -> Result<Vec<InboxRow>> {
     mail.engine
-        .store(|store| store.list_folder(folder_id))
+        .store(|store| store.list_folder(folder_id, limit))
         .map_err(text)
 }
 
 #[tauri::command(async)]
-pub fn list_label(mail: State<'_, Mail>, label_id: i64) -> Result<Vec<InboxRow>> {
+pub fn list_label(mail: State<'_, Mail>, label_id: i64, limit: usize) -> Result<Vec<InboxRow>> {
     mail.engine
-        .store(|store| store.list_label(label_id))
+        .store(|store| store.list_label(label_id, limit))
         .map_err(text)
 }
 
@@ -421,6 +422,7 @@ pub async fn message_body(
             .as_deref()
             .map(nuvora_mime::trackers)
             .unwrap_or_default(),
+        to: message.to,
         body_unavailable: message.fetched && message.html.is_none() && message.text.is_none(),
         body_html,
         body_text: message.text,
@@ -467,7 +469,8 @@ async fn save_as(window: &WebviewWindow, name: &str, content: &[u8]) -> Result<S
     })
 }
 
-/// A name without anything that is a path or a control character on some system.
+/// A name without anything that is a path or a control character on some system. Windows also
+/// takes no dot or space at the end, and some names are devices there.
 fn file_name(name: &str) -> String {
     let clean: String = name
         .chars()
@@ -478,8 +481,26 @@ fn file_name(name: &str) -> String {
         })
         .take(120)
         .collect();
-    let clean = clean.trim().trim_start_matches('.');
-    if clean.is_empty() { "message" } else { clean }.to_owned()
+    let clean = clean.trim_start().trim_start_matches('.');
+    let clean = clean.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    match clean {
+        "" => "message".into(),
+        clean if is_device(clean) => format!("_{clean}"),
+        clean => clean.into(),
+    }
+}
+
+/// `CON`, `nul.txt` and the like.
+fn is_device(name: &str) -> bool {
+    let name = name.split('.').next().unwrap_or_default();
+    let name = name.trim_end().to_ascii_uppercase();
+    let port = name.strip_prefix("COM").or(name.strip_prefix("LPT"));
+    let port = port.is_some_and(|port| {
+        let mut port = port.chars();
+        let number = port.next().is_some_and(|c| "123456789¹²³".contains(c));
+        number && port.next().is_none()
+    });
+    port || matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL")
 }
 
 #[tauri::command]
@@ -623,6 +644,7 @@ pub async fn export_contacts(window: WebviewWindow, mail: State<'_, Mail>) -> Re
         name: contact.name,
         email: contact.email,
         categories: contact.groups,
+        details: contact.details,
     });
     let cards: Vec<_> = cards.collect();
     save_as(&window, "contacts.vcf", write_vcards(&cards).as_bytes()).await
@@ -924,10 +946,11 @@ pub fn list_signatures(mail: State<'_, Mail>) -> Result<Vec<Signature>> {
 #[tauri::command(async)]
 pub fn save_signature(mail: State<'_, Mail>, mut signature: Signature) -> Result<()> {
     signature.text = signature.text.trim().to_owned();
-    if signature.text.is_empty() {
+    signature.html = nuvora_mime::sanitize_html(&signature.html);
+    // A logo is enough.
+    if signature.text.is_empty() && !nuvora_mime::has_picture(&signature.html) {
         return Err("Write something in the signature first.".into());
     }
-    signature.html = nuvora_mime::sanitize_html(&signature.html);
     if signature.name.trim().is_empty() {
         signature.name = "Untitled signature".into();
     }
@@ -1212,10 +1235,7 @@ pub fn snooze(
     message_id: i64,
     until: Option<i64>,
 ) -> Result<()> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |time| time.as_millis() as i64);
-    if until.is_some_and(|until| until <= now) {
+    if until.is_some_and(|until| until <= now()) {
         return Err("Choose a time in the future.".into());
     }
     let changed = mail
@@ -1240,34 +1260,77 @@ pub fn snooze(
     Ok(())
 }
 
-/// Move with `work`, then take the message out of the open lists.
+/// Remind about a message of one's own if nobody replies by `until`, or not any more.
+#[tauri::command(async)]
+pub fn remind_about(
+    app: AppHandle,
+    mail: State<'_, Mail>,
+    message_id: i64,
+    until: Option<i64>,
+) -> Result<()> {
+    if until.is_some_and(|until| until <= now()) {
+        return Err("Choose a time in the future.".into());
+    }
+    let kept = mail
+        .engine
+        .store(|store| store.remind_about(message_id, until));
+    if !kept.map_err(text)? {
+        return Err("This message is not in the Sent folder.".into());
+    }
+    let message_ids = [message_id];
+    emit(&app, "mail:unsnoozed", Unsnoozed { message_ids });
+    Ok(())
+}
+
+pub(crate) fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as i64)
+}
+
+/// Move with `work`, then take the message out of the open lists. Returns the folder it came
+/// from, or `None` when there is no way back: mail from a file, deleted from the Trash.
 fn relocate(
     app: &AppHandle,
     mail: &Mail,
     message_id: i64,
+    refused: impl Into<String>,
     work: impl FnOnce(&mut nuvora_store::MailStore) -> std::result::Result<bool, StoreError>,
-) -> Result<bool> {
-    let (moved, place) = mail
+) -> Result<Option<i64>> {
+    // One second more than the interface gives, so that the last moment is not a race.
+    let hold = UNDO_MS + 1_000;
+    let done = mail
         .engine
         .store(|store| {
             let place = store.locate(message_id)?;
-            Ok::<_, StoreError>((work(store)?, place))
+            let from = store.folder_of(message_id)?;
+            if !work(store)? {
+                return Ok(None);
+            }
+            store.hold_move(message_id, now() + hold)?;
+            let from = from.filter(|_| matches!(store.folder_of(message_id), Ok(Some(_))));
+            Ok::<_, StoreError>(Some((from, place)))
         })
         .map_err(text)?;
-    if moved {
-        emit(
-            app,
-            "mail:removed",
-            Removed {
-                message_id,
-                snoozed: false,
-            },
-        );
-        if let Some(place) = place {
-            mail.engine.flush(place.account_id);
-        }
+    let Some((from, place)) = done else {
+        return Err(refused.into());
+    };
+    emit(
+        app,
+        "mail:removed",
+        Removed {
+            message_id,
+            snoozed: false,
+        },
+    );
+    if let Some(place) = place {
+        let engine = mail.engine.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(hold as u64 + 50)).await;
+            engine.flush(place.account_id);
+        });
     }
-    Ok(moved)
+    Ok(from)
 }
 
 #[tauri::command(async)]
@@ -1276,18 +1339,16 @@ pub fn move_message(
     mail: State<'_, Mail>,
     message_id: i64,
     target: String,
-) -> Result<()> {
+) -> Result<Option<i64>> {
     let role = match target.as_str() {
         "trash" => FolderRole::Trash,
         "archive" => FolderRole::Archive,
         _ => return Err("Unknown folder.".into()),
     };
-    match relocate(&app, &mail, message_id, |store| {
+    let refused = format!("This account has no {target} folder.");
+    relocate(&app, &mail, message_id, refused, |store| {
         store.move_to_role(message_id, role)
-    })? {
-        true => Ok(()),
-        false => Err(format!("This account has no {target} folder.")),
-    }
+    })
 }
 
 // ponytail: only inside one account. A move to another one needs a copy, a confirmation from
@@ -1298,13 +1359,31 @@ pub fn move_to_folder(
     mail: State<'_, Mail>,
     message_id: i64,
     folder_id: i64,
-) -> Result<()> {
-    match relocate(&app, &mail, message_id, |store| {
+) -> Result<Option<i64>> {
+    let refused = "The message cannot be moved to this folder.";
+    relocate(&app, &mail, message_id, refused, |store| {
         store.move_to_folder(message_id, folder_id)
-    })? {
-        true => Ok(()),
-        false => Err("The message cannot be moved to this folder.".into()),
+    })
+}
+
+/// Take a move back. `folder_id` is the folder the message came from.
+#[tauri::command(async)]
+pub fn undo_move(
+    app: AppHandle,
+    mail: State<'_, Mail>,
+    message_id: i64,
+    folder_id: i64,
+) -> Result<()> {
+    let back = mail
+        .engine
+        .store(|store| store.undo_move(message_id, folder_id, now()))
+        .map_err(text)?;
+    if !back {
+        return Err("It is too late to undo: the message has moved already.".into());
     }
+    let message_ids = [message_id];
+    emit(&app, "mail:unsnoozed", Unsnoozed { message_ids });
+    Ok(())
 }
 
 // Folders and the connection
@@ -1355,4 +1434,28 @@ pub async fn network_changed(mail: State<'_, Mail>, online: bool) -> Result<Rear
         mail.engine.reconnect();
     }
     Ok(Rearmed { rearmed: online })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_name;
+
+    #[test]
+    fn a_file_gets_a_name_that_every_system_takes() {
+        for (name, clean) in [
+            ("Звіт за грудень.pdf", "Звіт за грудень.pdf"),
+            ("Re: a/b\\c \"d\"?\n", "Re_ a_b_c _d___"),
+            ("..hidden", "hidden"),
+            (" report. . ", "report"),
+            ("...", "message"),
+            ("aux.txt", "_aux.txt"),
+            ("Con", "_Con"),
+            ("NUL.tar.gz", "_NUL.tar.gz"),
+            ("com¹", "_com¹"),
+            ("Contract.txt", "Contract.txt"),
+            ("COM10", "COM10"),
+        ] {
+            assert_eq!(file_name(name), clean, "{name:?}");
+        }
+    }
 }

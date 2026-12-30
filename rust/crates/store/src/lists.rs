@@ -1,22 +1,15 @@
 //! What the interface lists: the inbox, folders, labels and smart lanes, and the sidebar.
 
 use crate::{MailStore, StoreError};
-use nuvora_core::view::{InboxRow, Lane, MailAccount, MailFolder, MailLabel};
-use rusqlite::{Row, params};
+use nuvora_core::{
+    Address,
+    view::{InboxRow, Lane, MailAccount, MailFolder, MailLabel},
+};
+use rusqlite::Row;
 use std::collections::BTreeMap;
 
-/// Position in descending (date, id) order. An undated message sorts last.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct InboxCursor {
-    pub date: Option<i64>,
-    pub id: i64,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub struct InboxPage {
-    pub rows: Vec<InboxRow>,
-    pub next: Option<InboxCursor>,
-}
+/// The limit of a list that is wanted whole.
+pub const ALL: usize = usize::MAX;
 
 /// Each lane is a condition over columns already stored; no lane sends anything about a message
 /// anywhere.
@@ -72,7 +65,11 @@ pub(crate) const COLUMNS: &str =
     "m.id, m.account_id, m.thread_id, m.subject, m.from_name, m.from_address,
     m.date, m.seen, m.flagged, m.has_attachments, m.snippet, m.snooze_until,
     (SELECT json_group_array(l.name ORDER BY l.name) FROM message_labels ml
-         JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id)";
+         JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id),
+    (SELECT coalesce(m.to_addresses, '[]') FROM folders own
+         WHERE own.id = m.folder_id AND own.role IN ('sent', 'drafts')),
+    (SELECT r.remind_at FROM follow_ups r JOIN folders own ON own.id = m.folder_id
+         WHERE r.account_id = m.account_id AND r.message_id = m.message_id AND own.role = 'sent')";
 pub(crate) const MAIL: &str =
     "messages m JOIN folders f ON f.id = m.folder_id AND f.account_id = m.account_id";
 const INBOX: &str = "f.name = 'INBOX' AND m.snooze_until IS NULL";
@@ -85,7 +82,7 @@ pub(crate) const BEST: &str =
     "f.name <> 'INBOX', coalesce(f.role IN ('archive', 'junk', 'trash'), 0), m.id";
 /// A draft reply is yours, not an answer. The same message filed in two folders is no answer
 /// to itself either.
-const WAITING: &str = "f.role = 'sent' AND NOT EXISTS (
+pub(crate) const WAITING: &str = "f.role = 'sent' AND NOT EXISTS (
     SELECT 1 FROM messages r JOIN folders rf ON rf.id = r.folder_id
     WHERE r.thread_id = m.thread_id AND r.deleted = 0
         AND (rf.role IS NULL OR rf.role NOT IN ('sent', 'drafts'))
@@ -171,19 +168,20 @@ impl MailStore {
     }
 
     pub fn list_inbox(&self, account: Option<i64>) -> Result<Vec<InboxRow>, StoreError> {
-        self.list_lane(Lane::Inbox, account, 0)
+        self.list_lane(Lane::Inbox, account, 0, ALL)
     }
 
     /// Everything that lives in a folder, snoozed mail included.
-    pub fn list_folder(&self, folder: i64) -> Result<Vec<InboxRow>, StoreError> {
-        self.rows("m.folder_id = ?1", NEWEST, [folder])
+    /// The lists have their first `limit` rows.
+    pub fn list_folder(&self, folder: i64, limit: usize) -> Result<Vec<InboxRow>, StoreError> {
+        self.rows("m.folder_id = ?1", &first(NEWEST, limit), [folder])
     }
 
-    pub fn list_label(&self, label: i64) -> Result<Vec<InboxRow>, StoreError> {
+    pub fn list_label(&self, label: i64, limit: usize) -> Result<Vec<InboxRow>, StoreError> {
         let labelled = "m.id IN (SELECT message_id FROM message_labels WHERE label_id = ?1)";
         self.rows(
             &once(&format!("{MAIL} WHERE m.deleted = 0 AND {labelled}"), BEST),
-            NEWEST,
+            &first(NEWEST, limit),
             [label],
         )
     }
@@ -195,6 +193,7 @@ impl MailStore {
         lane: Lane,
         account: Option<i64>,
         today_start: i64,
+        limit: usize,
     ) -> Result<Vec<InboxRow>, StoreError> {
         let order = match lane {
             Lane::Snoozed => "m.snooze_until, m.id", // What comes back first.
@@ -205,7 +204,11 @@ impl MailStore {
         if lane == Lane::Attachments {
             condition = once(&format!("{MAIL} WHERE m.deleted = 0 AND {condition}"), BEST);
         }
-        self.rows(&condition, order, [account])
+        let mut rows = self.rows(&condition, &first(order, limit), [account])?;
+        if lane == Lane::Inbox {
+            rows.splice(0..0, self.unanswered(account)?);
+        }
+        Ok(rows)
     }
 
     // ponytail: one scan over all mail per sidebar refresh. Partial indexes per lane if a
@@ -277,7 +280,7 @@ impl MailStore {
         )
     }
 
-    fn rows(
+    pub(crate) fn rows(
         &self,
         condition: &str,
         order: &str,
@@ -289,49 +292,27 @@ impl MailStore {
         let rows = stmt.query_map(values, inbox_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
 
-    /// Fetch one bounded page. Reuse the returned cursor only in the same Inbox scope.
-    pub fn inbox_page(
-        &self,
-        account: Option<i64>,
-        after: Option<InboxCursor>,
-        size: u16,
-    ) -> Result<InboxPage, StoreError> {
-        if !(1..=200).contains(&size) {
-            return Err(StoreError::InvalidPageSize);
-        }
-        let mut stmt = self.db.prepare(&format!(
-            "SELECT {COLUMNS} FROM {MAIL}
-             WHERE {INBOX} AND m.deleted = 0 AND (?1 IS NULL OR m.account_id = ?1)
-                 AND (?2 IS NULL OR m.date < ?3
-                     OR (m.date = ?3 AND m.id < ?2)
-                     OR (m.date IS NULL AND (?3 IS NOT NULL OR m.id < ?2)))
-             ORDER BY {NEWEST} LIMIT ?4"
-        ))?;
-        let values = params![
-            account,
-            after.map(|cursor| cursor.id),
-            after.and_then(|cursor| cursor.date),
-            size + 1
-        ];
-        let mut rows = stmt
-            .query_map(values, inbox_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let next = if rows.len() > usize::from(size) {
-            rows.pop();
-            rows.last().map(|row| InboxCursor {
-                date: row.date,
-                id: row.id,
-            })
-        } else {
-            None
-        };
-        Ok(InboxPage { rows, next })
-    }
+fn first(order: &str, limit: usize) -> String {
+    format!("{order} LIMIT {}", i64::try_from(limit).unwrap_or(i64::MAX))
+}
+
+fn recipients(list: &str) -> Vec<String> {
+    // Imported mail has a plain list here instead of JSON.
+    let Ok(people) = serde_json::from_str::<Vec<Address>>(list) else {
+        return vec![list.to_owned()];
+    };
+    let name = |person: Address| {
+        let name = person.name.filter(|name| !name.trim().is_empty());
+        name.unwrap_or(person.address)
+    };
+    people.into_iter().map(name).collect()
 }
 
 pub(crate) fn inbox_row(row: &Row<'_>) -> rusqlite::Result<InboxRow> {
     let labels: String = row.get(12)?;
+    let to: Option<String> = row.get(13)?;
     Ok(InboxRow {
         id: row.get(0)?,
         account_id: row.get(1)?,
@@ -339,12 +320,14 @@ pub(crate) fn inbox_row(row: &Row<'_>) -> rusqlite::Result<InboxRow> {
         subject: row.get(3)?,
         from_name: row.get(4)?,
         from_address: row.get(5)?,
+        to: to.map(|list| recipients(&list)),
         date: row.get(6)?,
         seen: row.get(7)?,
         flagged: row.get(8)?,
         has_attachments: row.get(9)?,
         snippet: row.get(10)?,
         snooze_until: row.get(11)?,
+        remind_at: row.get(14)?,
         labels: serde_json::from_str(&labels).unwrap_or_default(),
         highlight: None,
     })

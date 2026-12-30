@@ -82,7 +82,7 @@ pub fn AccountWindow(
         Window::Rules => view! { <RulesWindow mail leave=close /> }.into_any(),
         Window::Settings => view! { <General mail theme leave=close /> }.into_any(),
         Window::Assistant => view! { <AssistantWindow leave=close /> }.into_any(),
-        Window::Help => view! { <HelpWindow leave=close /> }.into_any(),
+        Window::Help => view! { <HelpWindow mail leave=close /> }.into_any(),
         Window::Apps => view! { <AppsWindow mail leave=close /> }.into_any(),
         Window::Backup => view! { <BackupWindow mail leave=close /> }.into_any(),
         Window::Add => view! {
@@ -300,7 +300,9 @@ fn Manual(mail: Mail) -> impl IntoView {
                 return;
             }
             let Ok(answer) = answer else { return };
-            form.update(|form| form.fill(&answer));
+            found.with_untracked(|before| {
+                form.update(|form| form.fill(&answer, before.as_ref()));
+            });
             if problems.with_untracked(|problems| !problems.is_empty()) {
                 problems.set(form.with_untracked(Form::problems));
             }
@@ -721,7 +723,11 @@ fn Entry(mail: Mail, connection: RwSignal<Connection>, id: i64) -> impl IntoView
                 icon=Icon::Lock
                 label=format!("Change the password: {email}")
                 disabled=busy
-                on:click=move |_| step.set(Step::Password)
+                on:click=move |_| {
+                    // The field comes up empty.
+                    password.set(String::new());
+                    step.set(Step::Password);
+                }
             />
         }
         .into_any(),

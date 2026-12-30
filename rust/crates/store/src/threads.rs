@@ -13,20 +13,23 @@ pub(crate) struct ThreadInput {
     pub message_id: Option<String>,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
+    pub from: Option<String>,
     pub subject: Option<String>,
     pub date: Option<i64>,
     pub seen: bool,
+    /// The conversation it is in now.
+    pub thread: Option<i64>,
 }
 
 impl MailStore {
-    /// Regroup an account's messages. Running it again gives the same conversations.
-    // ponytail: rebuilds the whole account; reconcile only the touched threads if a large
-    // mailbox ever shows this on a profile.
+    /// Regroup an account's messages. Running it again gives the same conversations, and a
+    /// conversation that did not change is not written again.
     pub fn rebuild_threads(&mut self, account: i64) -> Result<usize, StoreError> {
         let tx = self.db.transaction()?;
         let messages: Vec<ThreadInput> = tx
             .prepare(
-                "SELECT id, message_id, in_reply_to, reference_ids, subject, date, seen
+                "SELECT id, message_id, in_reply_to, reference_ids, subject, date, seen, thread_id,
+                     lower(from_address)
                  FROM messages WHERE account_id = ?1 ORDER BY id",
             )?
             .query_map([account], |row| {
@@ -38,15 +41,31 @@ impl MailStore {
                     subject: row.get(4)?,
                     date: row.get(5)?,
                     seen: row.get(6)?,
+                    thread: row.get(7)?,
+                    from: row.get(8)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
-        tx.execute("DELETE FROM threads WHERE account_id = ?1", [account])?;
+        type Thread = (Option<String>, Option<i64>, i64, i64);
+        let mut known: HashMap<i64, Thread> = tx
+            .prepare(
+                "SELECT id, subject, last_message_at, message_count, unread_count
+                 FROM threads WHERE account_id = ?1",
+            )?
+            .query_map([account], |row| {
+                let thread = (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+                Ok((row.get(0)?, thread))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         let groups = group(&messages);
         {
             let mut create = tx.prepare(
                 "INSERT INTO threads(account_id, subject, last_message_at, message_count, unread_count)
                  VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
+            )?;
+            let mut change = tx.prepare(
+                "UPDATE threads SET subject = ?2, last_message_at = ?3, message_count = ?4,
+                     unread_count = ?5 WHERE id = ?1",
             )?;
             let mut assign = tx.prepare("UPDATE messages SET thread_id = ?2 WHERE id = ?1")?;
             for members in &groups {
@@ -55,20 +74,41 @@ impl MailStore {
                 let first = members
                     .iter()
                     .min_by_key(|message| (message.date.is_none(), message.date));
-                let thread: i64 = create.query_row(
-                    params![
-                        account,
-                        first.and_then(|message| message.subject.as_deref()),
-                        members.iter().filter_map(|message| message.date).max(),
-                        members.len() as i64,
-                        members.iter().filter(|message| !message.seen).count() as i64,
-                    ],
-                    |row| row.get(0),
-                )?;
+                let wanted: Thread = (
+                    first.and_then(|message| message.subject.clone()),
+                    members.iter().filter_map(|message| message.date).max(),
+                    members.len() as i64,
+                    members.iter().filter(|message| !message.seen).count() as i64,
+                );
+                let (subject, last, count, unread) = &wanted;
+                // The first of its messages that has a conversation nobody else took keeps it.
+                let old = members.iter().find_map(|message| {
+                    let id = message.thread?;
+                    known.remove(&id).map(|thread| (id, thread))
+                });
+                let thread: i64 = match old {
+                    Some((id, thread)) => {
+                        if thread != wanted {
+                            change.execute(params![id, subject, last, count, unread])?;
+                        }
+                        id
+                    }
+                    None => create
+                        .query_row(params![account, subject, last, count, unread], |row| {
+                            row.get(0)
+                        })?,
+                };
                 for message in members {
+                    if message.thread == Some(thread) {
+                        continue;
+                    }
                     assign.execute(params![message.id, thread])?;
                 }
             }
+        }
+        // What is left belongs to no message any more.
+        for thread in known.keys() {
+            tx.execute("DELETE FROM threads WHERE id = ?1", [thread])?;
         }
         tx.commit()?;
         Ok(groups.len())
@@ -114,10 +154,27 @@ pub(crate) fn group(messages: &[ThreadInput]) -> Vec<Vec<usize>> {
     for bucket in by_subject.values_mut() {
         let date = |index: usize| messages[index].date.unwrap_or(0);
         bucket.sort_by_key(|index| date(*index));
-        for pair in bucket.windows(2) {
-            if date(pair[1]).saturating_sub(date(pair[0])) <= SUBJECT_WINDOW_MS {
-                sets.union(pair[0], pair[1]);
+        // Two people who both write "Invoice" are not in one conversation. A reply belongs to
+        // what came before it, and anything else only to mail of the same sender.
+        let (mut last, mut last_from) = (None, HashMap::<&str, usize>::new());
+        for &index in bucket.iter() {
+            let subject = messages[index]
+                .subject
+                .as_deref()
+                .unwrap_or_default()
+                .trim();
+            let from = messages[index].from.as_deref();
+            let own = from.and_then(|from| last_from.insert(from, index));
+            let before = match without_prefixes(subject).len() < subject.len() {
+                true => last,
+                false => own,
+            };
+            if let Some(before) = before
+                && date(index).saturating_sub(date(before)) <= SUBJECT_WINDOW_MS
+            {
+                sets.union(before, index);
             }
+            last = Some(index);
         }
     }
 
@@ -140,8 +197,8 @@ fn bare_id(id: &str) -> Option<&str> {
     (!id.is_empty()).then_some(id)
 }
 
-/// Drop reply and forward prefixes (`Re:`, `Fwd:`, `Re[2]:`), case and extra spaces.
-fn normalize_subject(subject: &str) -> String {
+/// The subject after `Re:`, `Fwd:`, `Re[2]:` and the like.
+fn without_prefixes(subject: &str) -> &str {
     let mut rest = subject.trim();
     while let Some((prefix, tail)) = rest.split_once(':') {
         let prefix = prefix.trim_end();
@@ -163,7 +220,13 @@ fn normalize_subject(subject: &str) -> String {
         }
         rest = tail.trim_start();
     }
-    rest.split_whitespace()
+    rest
+}
+
+/// Drop the prefixes, case and extra spaces.
+fn normalize_subject(subject: &str) -> String {
+    without_prefixes(subject)
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
@@ -198,6 +261,7 @@ mod tests {
         ThreadInput {
             message_id: (!id.is_empty()).then(|| format!("<{id}>")),
             in_reply_to: (!reply_to.is_empty()).then(|| format!("<{reply_to}>")),
+            from: Some("ann@x".into()),
             subject: Some(subject.into()),
             date: Some(day * 24 * 60 * 60 * 1000),
             ..ThreadInput::default()
@@ -219,6 +283,25 @@ mod tests {
             group(&messages),
             [vec![0, 1, 2, 4], vec![3], vec![5], vec![6]]
         );
+    }
+
+    #[test]
+    fn strangers_with_the_same_subject_stay_apart() {
+        let from = |from: &str, subject, day| ThreadInput {
+            from: Some(from.into()),
+            ..message("", "", subject, day)
+        };
+        let messages = [
+            from("ann@x", "Invoice", 0),
+            from("bo@x", "Invoice", 1),
+            from("ann@x", "invoice", 2),
+            from("cy@x", "Re: Invoice", 3),
+            ThreadInput {
+                from: None,
+                ..message("", "", "Invoice", 3)
+            },
+        ];
+        assert_eq!(group(&messages), [vec![0, 2, 3], vec![1], vec![4]]);
     }
 
     #[test]
